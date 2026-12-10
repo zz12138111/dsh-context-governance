@@ -84,7 +84,7 @@ PowerShell 5.1 若被 ExecutionPolicy 拦住，用 `powershell -NoProfile -Execu
 ## 证据索引
 
 > **A** = 可复跑命令+输出行 / 可打开的 `文件:行`；**B** = 估算或历史快照，**非承诺**；**C** = 环境前置，**未验证/需真机**。**档位列只写单字母**（补充说明在支撑列括号内），便于机械统计。
-> 行号基准：**HEAD `b7ed62b`**（`v1.1.0` tag = `624db37`，行号在 `index.js`/`cg-status.js`/`identity.js` 三文件会偏移）。
+> 行号基准：**代码冻结 commit `15e03bb`**（此后所有笔均为 docs/test，代码行号不再变化）。`v1.1.0` tag = `624db37` 早于该点，`index.js`/`cg-status.js`/`identity.js` 三处在 tag 树会偏移。
 
 | 本文陈述 | 支撑 | 档位 |
 |---|---|---|

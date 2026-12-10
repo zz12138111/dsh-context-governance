@@ -89,7 +89,7 @@ pwsh -NoProfile -File .\dsh-context-governance\packages\dsh-context-governance\i
 ## 证据索引
 
 > 口径：**A** = 可复跑命令+输出行，或可打开的 `文件:行`（打开即命中陈述）；**B** = 观感/估算，**非承诺**；**C** = 环境前置，**未验证/需真机**。**档位列只写 `A`/`B`/`C` 单字母**（补充说明在支撑列括号内），便于机械统计。
-> 行号基准：**HEAD `b7ed62b`**。注意 `v1.1.0` tag 指向 `624db37`（早 17 个 commit），其间 `src/index.js`、`src/commands/cg-status.js`、`src/roots/identity.js` 行号会偏移；**`install.ps1` 不在 tag 树内**（`0640cd8` 才加入），按 tag 检出仓库时该文件不存在。
+> 行号基准：**代码冻结 commit `15e03bb`**（此后所有笔均为 docs/test，代码行号不再变化）。`v1.1.0` tag = `624db37` **早于该冻结点**，`src/index.js`、`src/commands/cg-status.js`、`src/roots/identity.js` 三处在 tag 树会偏移；**`install.ps1` 不在 tag 树内**（`0640cd8` 才加入），按 tag 检出仓库时该文件不存在。距离数字不写死，以 `git rev-list --count v1.1.0..15e03bb` 现读为准。
 
 | 本文陈述 | 支撑 | 档位 |
 |---|---|---|
