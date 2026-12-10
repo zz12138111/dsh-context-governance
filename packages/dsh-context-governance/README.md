@@ -18,7 +18,7 @@
 
 ## 新用户先读（5 分钟上手）
 
-> 完整版：[快速上手 →](https://github.com/zz12138111/dsh-context-governance/blob/main/docs/guides/quickstart.md)（含安装步骤）。**1.1.1 起发布 npm 包 `dsh-context-governance`；本包只含插件运行文件，完整指南在仓库内 `docs/guides/`。**
+> 完整版：[快速上手 →](https://github.com/zz12138111/dsh-context-governance/blob/main/docs/guides/quickstart.md)（含安装步骤）。**1.1.1 起 `package.json` 已去 `private`、可按 npm 分发；是否已上架以 npm registry 为准；本包只含插件运行文件，完整指南在仓库内 `docs/guides/`。**
 
 **一句话**：给长任务加一层「防失忆 + 自动清理」——压缩前替你记笔记，压缩后帮你接上；不用复杂配置，装好默认就工作。
 
