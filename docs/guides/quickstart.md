@@ -83,7 +83,7 @@ PowerShell 5.1 若被 ExecutionPolicy 拦住，用 `powershell -NoProfile -Execu
 
 ## 证据索引
 
-> **A** = 可复跑命令+输出行 / 可打开的 `文件:行`；**B** = 估算或历史快照，**非承诺**；**C** = 环境前置，**未验证/需真机**。
+> **A** = 可复跑命令+输出行 / 可打开的 `文件:行`；**B** = 估算或历史快照，**非承诺**；**C** = 环境前置，**未验证/需真机**。**档位列只写单字母**（补充说明在支撑列括号内），便于机械统计。
 > 行号基准：**HEAD `b7ed62b`**（`v1.1.0` tag = `624db37`，行号在 `index.js`/`cg-status.js`/`identity.js` 三文件会偏移）。
 
 | 本文陈述 | 支撑 | 档位 |
@@ -98,10 +98,11 @@ PowerShell 5.1 若被 ExecutionPolicy 拦住，用 `powershell -NoProfile -Execu
 | 项目层最低 0.45 | `src/policy.js:73` = `export const PROJECT_AT_MIN = 0.45;` | A |
 | `native−0.02` 不抢宿主 | `src/policy.js:57` = `export const WINDOW_USABLE_MARGIN = 0.02;`（使用点 `:62`、`:67`） | A |
 | header 条目 8 行 / 整段 800 字符 | `src/memory/header.js:22-23`；整段硬截断 `:128` | A |
-| 实测注入约 69 tokens | 历史快照 `analysis/req-20261025-11/T3-评测记录.md:29`（3 条 / 276 字符）；算式 `src/memory/header.js:156` | **B**（非当前默认值） |
-| 宿主原生触发点 67.85%–69.34% | `src/policy.js:53` = `NATIVE_DEFAULT_RATIO = 0.6785`（67.85%）；**69.34% 是本机实测窗口值**，换模型会变 | 67.85% → A；69.34% → **C**（受模型输出预留影响） |
+| 实测注入约 69 tokens | 历史快照 `analysis/req-20261025-11/T3-评测记录.md:29`（3 条 / 276 字符）；算式 `src/memory/header.js:156`（非当前默认值） | B |
+| 宿主原生触发点 67.85% | `src/policy.js:53` = `NATIVE_DEFAULT_RATIO = 0.6785`（即 67.85%） | A |
+| 宿主原生触发点 69.34%（本机实测） | 本机实测窗口值；受模型输出预留下限影响，**换模型会变**（**需真机**） | C |
 | 每次压缩写 `compaction-cost` | `src/audit.js:230`（白名单）+ `src/compress/runtime.js:1843`（发出点） | A |
-| 单次重建开销约 3.4KB/次 | 无取数行 | **B**（估算） |
-| 去重清理 / 跨会话账单尚未交付 | 无取数行（属"未实现"陈述；代码中无对应事件/命令） | **B**（非承诺，说明"未做"） |
-| 不能阻止 `rm -rf` | 能力边界声明 | **B**（非承诺） |
-| Windows + DSH Desktop；PS 5.1 需 Bypass | 无真机取数行（本机 Win11） | **C** |
+| 单次重建开销约 3.4KB/次 | 无取数行（**估算**） | B |
+| 去重清理 / 跨会话账单尚未交付 | 无取数行（属"未实现"陈述；代码中无对应事件/命令）（**非承诺**，仅说明"未做"） | B |
+| 不能阻止 `rm -rf` | 能力边界声明（**非承诺**） | B |
+| Windows + DSH Desktop；PS 5.1 需 Bypass | 无真机取数行（本机 Win11）（**需真机**） | C |
