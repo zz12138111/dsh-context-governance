@@ -76,7 +76,7 @@ window.__ModuleLoader__.load({
         noSession: '无会话标识：会话级保存不可用（不会退化为全局写入）',
         percent: '触发百分比', unit: '%', save: '保存到本会话', saveGlobal: '保存为全局', saving: '保存中…',
         saved: '已保存', restore: '恢复默认', resetGlobal: '恢复全局设置', retry: '重试', loading: '读取中…', unavailable: '暂不可用', invalid: '输入无效',
-        openSettings: '打开设置页', chipUnknown: '压 —', chip: (t) => `压 ${t}`,
+        chipUnknown: '压 —', chip: (t) => `压 ${t}`,
       },
       en: {
         sectionLabel: 'Context governance', title: 'Compaction threshold', current: 'Effective', source: 'Source layer', when: 'Takes effect', note: 'Note',
@@ -90,7 +90,7 @@ window.__ModuleLoader__.load({
         noSession: 'No session id: session-level save unavailable (never falls back to global)',
         percent: 'Trigger percent', unit: '%', save: 'Save to this session', saveGlobal: 'Save globally', saving: 'Saving…',
         saved: 'Saved', restore: 'Restore default', resetGlobal: 'Reset to global', retry: 'Retry', loading: 'Loading…', unavailable: 'Unavailable', invalid: 'Invalid input',
-        openSettings: 'Open settings', chipUnknown: 'At —', chip: (t) => `At ${t}`,
+        chipUnknown: 'At —', chip: (t) => `At ${t}`,
       },
     };
     /**
@@ -804,8 +804,8 @@ window.__ModuleLoader__.load({
           setLayout(null);
           return;
         }
-        const inputRect = toRect(doc?.querySelector?.('[data-cg-composer]'))
-          ?? toRect(doc?.querySelector?.('textarea'))
+        // 1.1.1 R5③：`[data-cg-composer]` 是死选择器（宿主无该节点，B13 已裁定豁免），只删不修。
+        const inputRect = toRect(doc?.querySelector?.('textarea'))
           ?? null;
         const viewport = {
           width: globalThis.innerWidth ?? doc?.documentElement?.clientWidth ?? 1024,
@@ -848,7 +848,6 @@ window.__ModuleLoader__.load({
               intended: { left: layout.left, top: layout.top, width: layout.width, height: layout.height },
               measured: { left: Math.round(rect.left), top: Math.round(rect.top), width: Math.round(rect.width), height: Math.round(rect.height) },
               corrected: corrected === null ? null : { left: corrected.left, top: corrected.top },
-              portaled: true,
             }));
           } catch { /* 诊断失败不影响定位 */ }
           // B10 ③：同值返回 prev，避免新对象触发无意义重渲染。

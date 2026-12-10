@@ -222,3 +222,22 @@ export function inferAttachRoot(cwd, options = {}) {
   if (gitRoot !== null) return gitRoot;
   return inferCwdRoot(cwd, options);
 }
+
+/**
+ * 1.1.1 R5①：UI 保存（`POST /context-governance/session-policy`）时，会话根的**审计原因码**。
+ *
+ * 背景：UI 写入口只带 `sessionId`、不带 cwd，`resolveSessionRoot` 无法归类到受管根时会回落主根审计；
+ * 旧实现对此**不静默**——值照写，但审计上看不出"这笔为什么落主根"。本函数把判定抽成纯函数：
+ * - 受管根（`status === 'managed'` 且有 entry） → 返回 `null`（无需补发）
+ * - 无法归根（resolved 为 null 或 entry 为 null） → `'no-pin-or-cwd'`
+ * - 有 entry 但未受管（如 fail-closed / 域外） → `'unmanaged-root'`
+ *
+ * @param {{status?: string, entry?: object|null}|null} resolved
+ * @returns {string|null}
+ */
+export function uiSaveRootAuditReason(resolved) {
+  if (resolved === null || resolved === undefined) return 'no-pin-or-cwd';
+  if (resolved.entry === null || resolved.entry === undefined) return 'no-pin-or-cwd';
+  if (resolved.status !== 'managed') return 'unmanaged-root';
+  return null;
+}

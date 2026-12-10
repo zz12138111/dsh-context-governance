@@ -14,7 +14,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
 import { registerStatusCommand } from './commands/cg-status.js';
-import { identityDiagnostic, inferAttachRoot, loadStateV2, resolvePersistenceIdentity, samePath, sessionCwd } from './root-state.js';
+import { identityDiagnostic, inferAttachRoot, loadStateV2, resolvePersistenceIdentity, samePath, sessionCwd, uiSaveRootAuditReason } from './root-state.js';
 import { MEMORY_ROOT_REL, memoryRootFor, resolveDiagnosticsPath, userLevelDir } from './roots/paths.js';
 import { RootRegistry } from './roots/registry.js';
 import { RootStorePool } from './roots/store-pool.js';
@@ -1421,10 +1421,20 @@ let policyState = buildPolicyState(mergePluginPolicy(config), {
         const result = await writer.setAt({ sessionId, at, via });
         // 写入成功后刷新快照口径：否则 chip/气泡刚保存完仍显示上一次解析的旧值。
         if (result?.ok === true) {
+          const session = { id: sessionId, header: { id: sessionId } };
           try {
-            const session = { id: sessionId, header: { id: sessionId } };
             rememberSessionPolicy(policyForSession(session), session);
           } catch { /* 快照刷新失败不得影响写入结果 */ }
+          // 1.1.1 R5①：UI 写入口（POST /context-governance/session-policy）在无 pin / 无 cwd 时**不静默**：
+          // 值仍按 sessionId 落盘（重启读回不变），但补发 `root-unresolved{sessionId,cwd,reason}`，
+          // 让"这一笔落在主根审计"这件事在证据链上可见（原先只有压缩路径会写该事件）。
+          try {
+            const resolved = registry?.resolveSessionRoot?.(session) ?? null;
+            const auditReason = uiSaveRootAuditReason(resolved);
+            if (auditReason !== null) {
+              rootAudit?.append?.('root-unresolved', { sessionId, cwd: '', reason: auditReason });
+            }
+          } catch { /* 审计失败不影响写入结果 */ }
         }
         return result;
       },
