@@ -49,7 +49,7 @@ pwsh -NoProfile -File .\dsh-context-governance\packages\dsh-context-governance\i
 
 ## 快速上手
 
-见 **[快速上手 —— 上下文治理插件](docs/guides/quickstart.md)**。装好默认就工作：窗口到 **60%** 找安全时机提前压（`armed` 默认为**开**；要关用会话命令 `/cg compact disarm` 或配置 `compact.early.armed=false`，口径见 [提前压（early）能力说明](docs/提前压-early-能力说明.md)）；新会话 header 最多 **8 行 / 800 字符**（实测约 69 tokens）。
+见 **[快速上手 —— 上下文治理插件](docs/guides/quickstart.md)**。装好默认就工作：窗口到 **60%** 找安全时机提前压（`armed` 默认为**开**；要关用会话命令 `/cg compact disarm` 或配置 `compact.early.armed=false`，口径见 [提前压（early）能力说明](docs/提前压-early-能力说明.md)）；新会话 header 的**条目预算 8 行、整段 ≤800 字符**（实测约 69 tokens）。
 
 ## 命令
 
@@ -63,19 +63,18 @@ pwsh -NoProfile -File .\dsh-context-governance\packages\dsh-context-governance\i
 | `/cg compact [status\|arm\|disarm]` | 本会话提前压开关 |
 | `/cg last-cost` | 上一次压缩的成本行 |
 
-## 已知限制（1.1.0 随 Release 披露）
+## 已知限制（随 Release 披露）
 
-1. 无 pin / 无 cwd 会话经 UI 保存时，`policy-set` 落主根审计；该路径**尚未**发 `root-unresolved` 事件（下版补）。A2 值按 session id 落盘、不受影响。
-2. `/cg policy show` 的 `layers:` 不含运行时 A2，且 A1 标签写 `session`。
-3. `user-store:` 分隔符混用（仅诊断文本层面）。
-4. `compaction-loss{rollback-point,b-class}` 历史遗留假告警不删除；`8097e0a` 起改判 pass + `protection-covered`。
-5. 显式配置根内多根隔离不完整（`projectRoot` 内不再按 `.git` 细分根）。
-6. 宿主 cwd 校验先终止的任务形态（CP5）未真机覆盖，靠离线等价覆盖。
-7. 第二个 `DSH_HOME` 场景未做真机覆盖。
-8. token 由快照下发；真实边界是 loopback，**勿在非 loopback 暴露监听**。
-9. （内部发布工具）`compliance-scan.mjs` 按 git 跟踪文件扫；对解包目录运行会假绿。
+1. `/cg policy show` 的 `layers:` 不含运行时 A2，且 A1 标签写 `session`。
+2. `user-store:` 分隔符混用（仅诊断文本层面）。
+3. `compaction-loss{rollback-point,b-class}` 历史遗留假告警不删除；`8097e0a` 起改判 pass + `protection-covered`。
+4. 显式配置根内多根隔离不完整（`projectRoot` 内不再按 `.git` 细分根）。
+5. 宿主 cwd 校验先终止的任务形态（CP5）未真机覆盖，靠离线等价覆盖。
+6. 第二个 `DSH_HOME` 场景未做真机覆盖。
+7. token 由快照下发；真实边界是 loopback，**勿在非 loopback 暴露监听**。
+8. （内部发布工具）`compliance-scan.mjs` 按 git 跟踪文件扫；对解包目录运行会假绿。
 
-另：提前压的收益没有 A/B 量化数据；单次压缩有少量重建开销（约 3.4KB/次）；自动压缩在常规聊天里触发较少（防护重心在长任务）。
+另：提前压的收益没有 A/B 量化数据；单次压缩有少量重建开销（约 3.4KB/次，**估算值、非逐次实测**）；自动压缩在常规聊天里触发较少（防护重心在长任务）。
 
 ## 发布形态
 
@@ -86,3 +85,32 @@ pwsh -NoProfile -File .\dsh-context-governance\packages\dsh-context-governance\i
 ## 许可
 
 **MIT**，`Copyright (c) 2026 zz12138111`，见 [LICENSE](LICENSE)。运行时依赖 DSH 的 `@deepseek-ai/*`（MIT，`Copyright (c) 2026 DeepSeek`）；仓库内不含其源码副本。文档中出现的宿主源码行号/事件名/短句引用仅用于兼容性说明，版权归 DeepSeek。
+
+## 证据索引
+
+> 口径：**A** = 可复跑命令+输出行，或可打开的 `文件:行`（打开即命中陈述）；**B** = 观感/估算，**非承诺**；**C** = 环境前置，**未验证/需真机**。
+> 行号基准：**HEAD `b7ed62b`**。注意 `v1.1.0` tag 指向 `624db37`（早 17 个 commit），其间 `src/index.js`、`src/commands/cg-status.js`、`src/roots/identity.js` 行号会偏移；**`install.ps1` 不在 tag 树内**（`0640cd8` 才加入），按 tag 检出仓库时该文件不存在。
+
+| 本文陈述 | 支撑 | 档位 |
+|---|---|---|
+| 窗口到 60% 提前压 | `packages/dsh-context-governance/src/policy.js:14` = `'compact.at': 0.60,` | A |
+| `armed` 默认为开 | `packages/dsh-context-governance/src/policy.js:16` = `'compact.early.armed': true,` | A |
+| `engines.dsh` 双区间 / 0.3.0+ 拒载 | `packages/dsh-context-governance/package.json:43`（上界 `<0.3.0-0`） | A |
+| Node `>=22.19.0` | `packages/dsh-context-governance/package.json:42` | A |
+| header 条目 8 行 / 整段 800 字符 | `packages/dsh-context-governance/src/memory/header.js:22-23`（`maxLines: 8` / `maxChars: 800`）；硬截断 `:128` | A |
+| 实测约 69 tokens | 历史实测快照：`analysis/req-20261025-11/T3-评测记录.md:29`（3 条、`totalChars=276`、`tokensInjected=69`）；算式 `src/memory/header.js:156` = `Math.ceil(text.length / 4)` | **B**（随条目内容变化，非固定值） |
+| 会话指针库 `<DSH home>/context-governance/sessions/<sessionId>/` | `packages/dsh-context-governance/src/memory/session-store.js:149` | A |
+| 7 条 `/cg` 子命令 | `packages/dsh-context-governance/src/commands/cg-status.js`：`profile:875`、`compact:942`、`set:980`、`policy show:993`、`roots:1029`、`last-cost:1035`、默认 `status:1056` | A |
+| 安装脚本三步（备份 / deps+bundles / junction） | `packages/dsh-context-governance/install.ps1:585`（变化才备份）、`:459`+`:596`（`file:` 依赖）、`:601-618`（bundles）、`:578`（junction） | A |
+| 备份名 `.bak-<时间戳>` | `install.ps1:283-284` | A |
+| 旧装法是真实目录时只报错不删 | `install.ps1:494`（规划期冲突）+ `:300`（删除期兜底） | A |
+| 默认 profile = `$env:DSH_HOME\profiles\desktop`，否则 `~\.dsh\…` | `install.ps1:373-378` | A |
+| `v1.1.0`（2026-11-15）/ tag | `git cat-file -p v1.1.0` → 对象 `341f0f7` → commit `624db37`；`taggerdate=2026-11-15T14:36:16+08:00` | A |
+| 附件 49 文件 / 282,986 B / SHA256 | `(tar -tf dist\dsh-context-governance-1.1.0-rc.19.zip \| Measure-Object).Count` → `49`；`(Get-Item …).Length` → `282986`；`(Get-FileHash … -Algorithm SHA256).Hash` → `A3AAD8CD…C02F9846`（全文见 [Runbook](docs/插件安装升级-Runbook.md) §8.1） | A |
+| `package.json` 仍 `private: true`；暂无 npm 发布 | `packages/dsh-context-governance/package.json:4` | A |
+| MIT / Copyright | `packages/dsh-context-governance/LICENSE:1`、`:3` | A |
+| Windows 实测；macOS / Linux 未验 | 无真机取数行（本机为 Windows 11） | **C** |
+| CP5 任务形态未真机覆盖；第二个 `DSH_HOME` 未覆盖 | 无取数行，靠离线等价覆盖 | **C** |
+| 不防误删 / 不存原文 / 不做图表 | 能力边界声明，非可核验量 | **B**（非承诺） |
+| 单次重建开销约 3.4KB/次 | 无取数行 | **B**（估算） |
+| 收益没有 A/B 量化 | 无取数行 | **B**（非承诺） |
