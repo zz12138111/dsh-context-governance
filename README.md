@@ -26,25 +26,54 @@
 
 ## 安装（约 30 秒）
 
+**两种来源拿到的东西不一样，先选对**：
+
+| 来源 | 拿到的是什么 | 包内文件数 | 适合 |
+|---|---|---|---|
+| **Release zip / npm tarball**（**推荐**） | **发布包**（白名单内容，**无 `test\`**） | **50** | 正常安装 / 验证发布件 |
+| `git clone` 仓库 | **开发树**（含 `test\` 103 个文件） | 153 | 改代码 / 跑测试 |
+
+### 推荐路径：发布包（解压到**持久路径**）
+
+> ⚠️ **必须解压到不会被清理的目录**（**不要**用 `Downloads` / `tmp`）：`file:` 依赖与 junction 会指向解压位置，**临时目录一被清理，插件即失效**。
+
+```powershell
+# 1) 解压到持久位置（示例：用户 DSH home 下；任何"不会被清理"的目录都可以）
+$dst = "$env:USERPROFILE\.dsh\packages\1.1.1"
+New-Item -ItemType Directory $dst -Force | Out-Null
+Expand-Archive -Path .\dsh-context-governance-1.1.1.zip -DestinationPath $dst -Force
+$pkg = Join-Path $dst 'dsh-context-governance'
+
+# 2) -PluginDir 指向**那个持久路径**；先 -DryRun 看计划
+pwsh -NoProfile -File (Join-Path $pkg 'install.ps1') -PluginDir $pkg -DryRun
+#    确认计划里的 dependencies 与 junction 都指向 $pkg，再去掉 -DryRun 正式执行
+pwsh -NoProfile -File (Join-Path $pkg 'install.ps1') -PluginDir $pkg
+# 重启 DSH
+```
+
+### 开发路径：`git clone` 仓库（得到的是**开发树**）
+
 ```powershell
 git clone https://github.com/zz12138111/dsh-context-governance.git
 pwsh -NoProfile -File .\dsh-context-governance\packages\dsh-context-governance\install.ps1
 # 重启 DSH
 ```
 
-脚本（幂等，可重跑；默认 profile = `$env:DSH_HOME\profiles\desktop`，否则 `~\.dsh\profiles\desktop`）：
+脚本默认 `-PluginDir` = 脚本所在目录，所以 clone 后直接跑 = junction 指向**开发树**（153 文件、含 `test\`）：改源码即时生效，**但它不是发布包内容**（发布包是 50 文件）。
 
-1. 备份 profile `package.json`（`.bak-<时间戳>`）；
+脚本行为（幂等，可重跑；默认 profile = `$env:DSH_HOME\profiles\desktop`，否则 `~\.dsh\profiles\desktop`）：
+
+1. 备份 profile `package.json`（`.bak-<时间戳>`，仅内容有变化时）；
 2. 写入 `dependencies["dsh-context-governance"] = "file:<插件目录>"` 与 `dsh.profile.bundles`；
 3. 建 `node_modules\dsh-context-governance` junction 指向插件目录。
 
 - 指定 profile：`-ProfileDir <path>`。
 - 卸载：同一脚本加 `-Uninstall`（删依赖键、bundle 项与 junction；保留备份）。
 - 只预览：`-DryRun`。
-- **Release zip**：**1.1.1 起发布面包内含 `install.ps1`**（`files` 已含；zip 与 npm tarball 各按白名单，出包时核）；拿到 **1.1.0 及更早**的旧包时，解压后从仓库下载 `packages\dsh-context-governance\install.ps1` 再运行 `pwsh -File install.ps1 -PluginDir <解压目录>`；或按 Runbook 手动安装。
+- **1.1.0 及更早**的 Release zip **不含** `install.ps1`：需从仓库另取脚本，再 `pwsh -File install.ps1 -PluginDir <解压目录>`；或按 Runbook 手动安装。
 - **不要**跑 `pnpm install` / `dsh plugin add`：会 prune 依赖或搬走 compression redirect。
 - **PowerShell 5.1**：若被 ExecutionPolicy 拦住，用 `powershell -NoProfile -ExecutionPolicy Bypass -File ...`（只影响本次进程）或改用 `pwsh` 7。
-- **旧装法是真实目录**（`node_modules\dsh-context-governance` 不是 junction）时，脚本会报错退出、**不会删除**；先按 Runbook 移除旧目录再跑。
+- **旧装法是真实目录**（`node_modules\dsh-context-governance` 不是 junction）时，脚本会报错退出、**不会删除**；先按 **[Runbook §4.0](docs/插件安装升级-Runbook.md)** 判定是 junction 还是实体目录——junction 走删链接，**实体目录改名留档（不删内容）**，再重跑脚本。
 - 手动步骤、升级与回滚见 **[插件安装升级 Runbook](docs/插件安装升级-Runbook.md)**。
 
 ## 快速上手

@@ -11,6 +11,24 @@
 
 前置：Windows + DSH Desktop（`engines.dsh` 见仓库 README）+ Node.js `>=22.19.0`。
 
+**先选对来源**：**Release zip / npm tarball = 发布包（50 文件，推荐）**；`git clone` 仓库 = **开发树（153 文件，含 `test\`）**——两者装出来的内容不一样。
+
+**推荐：发布包（解压到持久路径）**
+
+> ⚠️ **必须解压到不会被清理的目录**（**不要** `Downloads` / `tmp`）：依赖与 junction 会指向解压位置，临时目录被清理后插件即失效。
+
+```powershell
+$dst = "$env:USERPROFILE\.dsh\packages\1.1.1"
+New-Item -ItemType Directory $dst -Force | Out-Null
+Expand-Archive -Path .\dsh-context-governance-1.1.1.zip -DestinationPath $dst -Force
+$pkg = Join-Path $dst 'dsh-context-governance'
+pwsh -NoProfile -File (Join-Path $pkg 'install.ps1') -PluginDir $pkg -DryRun   # 先看计划
+pwsh -NoProfile -File (Join-Path $pkg 'install.ps1') -PluginDir $pkg          # 正式执行
+# 重启 DSH
+```
+
+**开发：clone 仓库（开发树）**
+
 ```powershell
 git clone https://github.com/zz12138111/dsh-context-governance.git
 cd dsh-context-governance
@@ -18,8 +36,8 @@ pwsh -NoProfile -File .\packages\dsh-context-governance\install.ps1
 # 重启 DSH
 ```
 
-脚本幂等、可重跑；`-Uninstall` 卸载，`-DryRun` 只预览。**1.1.1 起发布面包内含 `install.ps1`**（`files` 已含，出包时核 zip 与 npm tarball 白名单）；**1.1.0 及更早**的包不含脚本，需从仓库下载 `packages/dsh-context-governance/install.ps1` 后运行 `pwsh -File install.ps1 -PluginDir <解压目录>`；或按 Runbook。安装/卸载后**重启 DSH** 生效。
-PowerShell 5.1 若被 ExecutionPolicy 拦住，用 `powershell -NoProfile -ExecutionPolicy Bypass -File ...`（只影响本次进程）。若 `node_modules\dsh-context-governance` 已是真实目录（旧装法），脚本会报错退出、不删除；先按 Runbook 移除旧目录。
+脚本幂等、可重跑；`-Uninstall` 卸载，`-DryRun` 只预览；默认 `-PluginDir` = 脚本所在目录（所以 clone 后直接跑 = 指向开发树 153 文件，不是发布包 50 文件）。**1.1.0 及更早**的 zip 不含 `install.ps1`，需从仓库另取脚本再 `-PluginDir <解压目录>`；或按 Runbook。安装/卸载后**重启 DSH** 生效。
+PowerShell 5.1 若被 ExecutionPolicy 拦住，用 `powershell -NoProfile -ExecutionPolicy Bypass -File ...`（只影响本次进程）。若 `node_modules\dsh-context-governance` 已是真实目录（旧装法），脚本会报错退出、**不删除**；先按 **[Runbook §4.0](../插件安装升级-Runbook.md)** 判定类型——junction 走删链接、**实体目录改名留档（不删）**，再重跑脚本。
 
 ## 你是不是遇到过这些"崩溃瞬间"？
 

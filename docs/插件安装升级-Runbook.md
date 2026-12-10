@@ -145,6 +145,58 @@ $before | Format-List
 
 ## 4. 安装
 
+### 4.0 前置：`node_modules\dsh-context-governance` 已存在怎么办
+
+**先记住一条**：`install.ps1` 默认 `-PluginDir` ＝ `$PSScriptRoot`（脚本所在目录），它把 `dependencies` 与 junction **都指向该目录**。所以**你指向哪，决定耐久性**：
+
+| 指向 | 结果 |
+|---|---|
+| **持久路径**（如 `%USERPROFILE%\.dsh\packages\1.1.1\dsh-context-governance`，或任何长期保留的目录） | ✅ **推荐**。清理别处不影响插件 |
+| **临时/下载目录**（`Downloads`、`%TEMP%`、`D:\tmp\…`） | ⚠️ **能装上，但会失效**：清理该目录后 junction 悬空、DSH 解析失败（`/cg status` 报 `mem_*` 未注册一类症状） |
+| **开发树**（clone 出来的 `packages\dsh-context-governance`） | 改源码即时生效；但它是 **153 文件开发树**（含 `test\` 103），**不是发布包**（50 文件） |
+
+**装后自查**：`(Get-Item '<profile>\node_modules\dsh-context-governance' -Force).Target` 的值必须是你**会长期保留**的路径；指向 `Downloads`/`tmp` 就当场改。
+
+`install.ps1` **不会删除真实目录**（规划期 `:494` 报错、删除期 `:300` 兜底拒删），这是有意的。先判定它是 junction 还是实体目录：
+
+| 判定 | 命令 | 处置 |
+|---|---|---|
+| **junction**（`install.ps1` 建的） | `(Get-Item '<link>' -Force).LinkType` → `Junction` | 走 §6 的删链接（`cmd /c rmdir "<link>"`，只删链接不碰源码），再回 §4 重装 |
+| **实体目录**（旧装法：把包拷进去的） | `LinkType` 为空、`Target` 为空，`fsutil reparsepoint query "<link>"` 报 `not a reparse point` | **改名留档（不删内容）**，见下 |
+
+实体目录的处置（**可逆**）：
+
+```powershell
+$prof = Join-Path $env:USERPROFILE '.dsh\profiles\desktop'
+$link = Join-Path $prof 'node_modules\dsh-context-governance'
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+
+# 1) 先判定（误判成实体目录会更糟）
+$it = Get-Item $link -Force
+if ($it.LinkType -eq 'Junction') { throw '这是 junction：走 §6 删链接，不要改名' }
+if (-not $it.PSIsContainer)      { throw '不是目录：停手' }
+
+# 2) 记录改名前状态（留档后要能核对）
+$beforeVersion = (Get-Content (Join-Path $link 'package.json') -Raw | ConvertFrom-Json).version
+$beforeCount   = (Get-ChildItem $link -Recurse -File | Measure-Object).Count
+Write-Output "before: version=$beforeVersion files=$beforeCount"
+
+# 3) 改名留档（不删除）
+$bak = "dsh-context-governance.bak-$stamp"
+Rename-Item -LiteralPath $link -NewName $bak
+
+# 4) 验证留档完整（必须与改名前一致）
+Test-Path -LiteralPath $link                                   # False：原路径已让出
+(Get-Content (Join-Path $link "$bak\package.json") -Raw | ConvertFrom-Json).version   # = $beforeVersion
+(Get-ChildItem (Join-Path $link $bak) -Recurse -File | Measure-Object).Count          # = $beforeCount
+```
+
+原路径让出后，`install.ps1` 即可正常建 junction。
+
+- **回退**：安装失败要回旧版 → 删新 junction，把 `<name>.bak-<时间戳>` 改回原名（内容从未被删）。
+- **不推荐的替代**：先备份再**删除**实体目录——内容可恢复但多一道风险，且删除属不可逆动作，须先确认备份可用。
+- 若多个旧留档同时存在（`.bak-*` 多份），**保留全部、不自动清理**；清理属人工运维（见 §6「备份清理」）。
+
 ```powershell
 $prof   = Join-Path $env:USERPROFILE '.dsh\profiles\desktop'
 $plugin = '<repo>\packages\dsh-context-governance'
