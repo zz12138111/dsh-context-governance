@@ -107,8 +107,8 @@ pwsh -NoProfile -File .\dsh-context-governance\packages\dsh-context-governance\i
 
 ## 发布形态
 
-- **仅 GitHub Releases**：当前 `v1.1.0`（2026-11-15），附件 `dsh-context-governance-1.1.0-rc.19.zip`（49 文件 / 282,986 B / SHA256 `A3AAD8CD…F9846`）。
-- **暂无 npm 发布**；`package.json` 仍为 `private: true`。
+- **发布渠道**：GitHub Releases（当前 `v1.1.0`（2026-11-15），附件 `dsh-context-governance-1.1.0-rc.19.zip`（49 文件 / 282,986 B / SHA256 `A3AAD8CD…F9846`））；npm 见下条。
+- **npm**：包名 `dsh-context-governance`；1.1.1 起 `package.json` 已无 `private`（可发布），是否已上架以 npm registry 为准。
 - 发布说明以 **[GitHub Releases](https://github.com/zz12138111/dsh-context-governance/releases)** 为准。
 
 ## 许可
@@ -124,8 +124,8 @@ pwsh -NoProfile -File .\dsh-context-governance\packages\dsh-context-governance\i
 |---|---|---|
 | 窗口到 60% 提前压 | `packages/dsh-context-governance/src/policy.js:14` = `'compact.at': 0.60,` | A |
 | `armed` 默认为开 | `packages/dsh-context-governance/src/policy.js:16` = `'compact.early.armed': true,` | A |
-| `engines.dsh` 双区间 / 0.3.0+ 拒载 | `packages/dsh-context-governance/package.json:43`（上界 `<0.3.0-0`） | A |
-| Node `>=22.19.0` | `packages/dsh-context-governance/package.json:42` | A |
+| `engines.dsh` 双区间 / 0.3.0+ 拒载 | `packages/dsh-context-governance/package.json` 的 `engines` 段（1.1.1 包面 `:50-52`，上界 `<0.3.0-0`） | A |
+| Node `>=22.19.0` | `packages/dsh-context-governance/package.json` 的 `engines.node`（1.1.1 包面 `:51`） | A |
 | header 条目 8 行 / 整段 800 字符 | `packages/dsh-context-governance/src/memory/header.js:22-23`（`maxLines: 8` / `maxChars: 800`）；硬截断 `:128` | A |
 | 实测约 69 tokens | 历史实测快照：`analysis/req-20261025-11/T3-评测记录.md:29`（3 条、`totalChars=276`、`tokensInjected=69`）；算式 `src/memory/header.js:156` = `Math.ceil(text.length / 4)`（随条目内容变化，非固定值） | B |
 | 会话指针库 `<DSH home>/context-governance/sessions/<sessionId>/` | `packages/dsh-context-governance/src/memory/session-store.js:149` | A |
@@ -136,7 +136,7 @@ pwsh -NoProfile -File .\dsh-context-governance\packages\dsh-context-governance\i
 | 默认 profile = `$env:DSH_HOME\profiles\desktop`，否则 `~\.dsh\…` | `install.ps1:373-378` | A |
 | `v1.1.0`（2026-11-15）/ tag | `git cat-file -p v1.1.0` → 对象 `341f0f7` → commit `624db37`；`taggerdate=2026-11-15T14:36:16+08:00` | A |
 | 附件 49 文件 / 282,986 B / SHA256 | `(tar -tf dist\dsh-context-governance-1.1.0-rc.19.zip \| Measure-Object).Count` → `49`；`(Get-Item …).Length` → `282986`；`(Get-FileHash … -Algorithm SHA256).Hash` → `A3AAD8CD…C02F9846`（全文见 [Runbook](docs/插件安装升级-Runbook.md) §8.1） | A |
-| `package.json` 仍 `private: true`；暂无 npm 发布 | `packages/dsh-context-governance/package.json:4` | A |
+| `private`：1.1.0 时为 `"private": true`、未发 npm；1.1.1 起已去 `private` 并首发 npm | `packages/dsh-context-governance/package.json:4`（现为 `"license": "MIT"`；`git show v1.1.0:packages/dsh-context-governance/package.json` 同行为 `"private": true`） | A |
 | MIT / Copyright | `packages/dsh-context-governance/LICENSE:1`、`:3` | A |
 | Windows 实测；macOS / Linux 未验 | 无真机取数行（本机为 Windows 11）（**需真机**） | C |
 | CP5 任务形态未真机覆盖；第二个 `DSH_HOME` 未覆盖 | 无取数行，靠离线等价覆盖（**需真机**） | C |

@@ -18,7 +18,7 @@
 
 ## 新用户先读（5 分钟上手）
 
-> 完整版：[快速上手 →](https://github.com/zz12138111/dsh-context-governance/blob/main/docs/guides/quickstart.md)（含安装步骤）。**暂无 npm 发布；本包只含插件运行文件，完整指南在仓库内 `docs/guides/`。**
+> 完整版：[快速上手 →](https://github.com/zz12138111/dsh-context-governance/blob/main/docs/guides/quickstart.md)（含安装步骤）。**1.1.1 起发布 npm 包 `dsh-context-governance`；本包只含插件运行文件，完整指南在仓库内 `docs/guides/`。**
 
 **一句话**：给长任务加一层「防失忆 + 自动清理」——压缩前替你记笔记，压缩后帮你接上；不用复杂配置，装好默认就工作。
 
@@ -258,8 +258,8 @@ node --test "test/*.test.mjs"
 | 版本以 `package.json` 为唯一来源 | `packages/dsh-context-governance/package.json:3`（`"version"`） | A |
 | 已发布 `v1.1.0` / 包面锚 `52e5fe8` / 49 文件 / 282,986 B / SHA256 | `git cat-file -p v1.1.0` → 对象 `341f0f7` → commit `624db37`；`(tar -tf dist\dsh-context-governance-1.1.0-rc.19.zip \| Measure-Object).Count` → `49`；`(Get-Item …).Length` → `282986`；`(Get-FileHash … -Algorithm SHA256).Hash` → `A3AAD8CD…C02F9846` | A |
 | `install.ps1` 三步（备份 / `file:` 依赖 + bundles / junction） | `install.ps1:585`、`:459`+`:596`、`:601-618`、`:578` | A |
-| Release zip **不含** `install.ps1` | `package.json:24-29`（`files` 无该脚本）；zip 内条目 49 项中亦无 | A |
-| `engines.dsh` 双区间、0.3.0+ 拒载 | `package.json:43` | A |
+| 1.1.0 及更早的 Release zip **不含** `install.ps1`（49 项）；1.1.1 起纳入发布面（zip 与 npm tarball 均含，50 文件） | `package.json` 的 `files` 段（1.1.1 包面 `:32-37`，含 `install.ps1`）；产物实测：1.1.0 rc.19 zip 49 条目无该脚本，1.1.1 zip 与 npm tarball 各 50 条目均含（`tar -tf` 可数） | A |
+| `engines.dsh` 双区间、0.3.0+ 拒载 | `package.json` 的 `engines` 段（1.1.1 包面 `:50-52`） | A |
 | 摘要条目 8 行 / 整段 800 字符 | `src/memory/header.js:22-23`；整段硬截断 `:128` | A |
 | 历史实测约 69 tokens | `analysis/req-20261025-11/T3-评测记录.md:29`（3 条 / 276 字符）；算式 `src/memory/header.js:156` | B |
 | 默认 60% 提前压 | `src/policy.js:14` = `'compact.at': 0.60,` | A |
