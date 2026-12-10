@@ -241,3 +241,24 @@ export function uiSaveRootAuditReason(resolved) {
   if (resolved.status !== 'managed') return 'unmanaged-root';
   return null;
 }
+
+/**
+ * 1.1.1 R5①：把"UI 保存补发 root-unresolved"的**接线**抽成可测函数（index.js 调用它）。
+ *
+ * 为什么单独导出：只测纯函数 reason 不够——若 index.js 里那 6 行接线被删、或条件写反，
+ * 纯函数用例仍全绿。本函数承载"判定 + 落审计"两步，配合 `src/index.js` 的调用点守卫，
+ * 让"删掉调用"也会变红。
+ *
+ * @param {{sessionId: string, resolved: object|null, rootAudit: {append?: Function}|null}} input
+ * @returns {string|null} 实际写入的 reason（未写为 null）
+ */
+export function applyUiSaveRootAudit({ sessionId, resolved, rootAudit } = {}) {
+  const reason = uiSaveRootAuditReason(resolved);
+  if (reason === null) return null;
+  try {
+    rootAudit?.append?.('root-unresolved', { sessionId, cwd: '', reason });
+  } catch {
+    /* 审计失败不影响写入结果 */
+  }
+  return reason;
+}

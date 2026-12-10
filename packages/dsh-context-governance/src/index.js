@@ -14,7 +14,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
 import { registerStatusCommand } from './commands/cg-status.js';
-import { identityDiagnostic, inferAttachRoot, loadStateV2, resolvePersistenceIdentity, samePath, sessionCwd, uiSaveRootAuditReason } from './root-state.js';
+import { applyUiSaveRootAudit, identityDiagnostic, inferAttachRoot, loadStateV2, resolvePersistenceIdentity, samePath, sessionCwd } from './root-state.js';
 import { MEMORY_ROOT_REL, memoryRootFor, resolveDiagnosticsPath, userLevelDir } from './roots/paths.js';
 import { RootRegistry } from './roots/registry.js';
 import { RootStorePool } from './roots/store-pool.js';
@@ -1430,10 +1430,7 @@ let policyState = buildPolicyState(mergePluginPolicy(config), {
           // 让"这一笔落在主根审计"这件事在证据链上可见（原先只有压缩路径会写该事件）。
           try {
             const resolved = registry?.resolveSessionRoot?.(session) ?? null;
-            const auditReason = uiSaveRootAuditReason(resolved);
-            if (auditReason !== null) {
-              rootAudit?.append?.('root-unresolved', { sessionId, cwd: '', reason: auditReason });
-            }
+            applyUiSaveRootAudit({ sessionId, resolved, rootAudit });
           } catch { /* 审计失败不影响写入结果 */ }
         }
         return result;
