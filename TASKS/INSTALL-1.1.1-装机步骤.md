@@ -21,6 +21,7 @@ Get-ChildItem 'D:\tmp\cg-1.1.1\dsh-context-governance' | Select-Object Name
 
 > **⚠ 重装 / 覆盖安装必读（2026-12-11）**：本机现存解包树 `dist\unpacked\1.1.1\` 是 **1.1.1 第一版**（包内 `README.md:21` 仍为旧句，不是本版措辞）。**必须用本版新 zip 重新解包**（或解到新路径再改 `-PluginDir`）；直接沿用旧解包树会让装机树停在旧文本，**「装机树 ＝ 发布树」不成立**。
 > 解包后须核三件：① 新 zip `SHA256 = EB11FC51B051B4F7D9702AF7440B83BAFDC51468ED0F90DDCC517DE8E7F5BB9F`（295,595 B）；② 解出 **50 文件**；③ 解包树与新 zip 逐文件一致（无多无少、内容同）。
+> **执行细节（重装时）**：① **原地重解** `dist\unpacked\1.1.1` 时 junction 目标路径不变 → **不必重建 junction**（只有 `-PluginDir` 换到新路径时才需要）；② 旧解包树被覆盖后**仍可复原**——`dist\` 保留的 `dsh-context-governance-1.1.1-作废-锚d65f510.zip` 可重解出旧版，**来源不断**（这也是"留痕不删"的实际用途之一）。
 
 ## 1. 装前备份（**先做，出问题靠它回退**）
 
