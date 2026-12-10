@@ -122,6 +122,7 @@ test('C1 区间单一真源：engines.dsh === DEFAULT_MATRIX.host.join(" || ")�
   assert.equal(satisfiesRange('0.2.2-rc.3', DEFAULT_MATRIX.host[1]), true);
   // 精确版本同值不在单测承担：它由 R7/§9a 的四处同值核对（package.json / tag / Release 标题 / README）
   // 与 `npm view` 保证。此处只校验 SemVer 形态，避免每次升版触发机械改断言（需求 2026-12-10 裁 B）。
+  // 断言锚定两端、不接受前导 `v`：`package.json` 的 `version` 历来无 `v` 前缀（`v` 只出现在 tag 名上）。
   assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
 });
 
