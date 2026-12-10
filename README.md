@@ -136,7 +136,7 @@ pwsh -NoProfile -File .\dsh-context-governance\packages\dsh-context-governance\i
 | 默认 profile = `$env:DSH_HOME\profiles\desktop`，否则 `~\.dsh\…` | `install.ps1:373-378` | A |
 | `v1.1.0`（2026-11-15）/ tag | `git cat-file -p v1.1.0` → 对象 `341f0f7` → commit `624db37`；`taggerdate=2026-11-15T14:36:16+08:00` | A |
 | 附件 49 文件 / 282,986 B / SHA256 | `(tar -tf dist\dsh-context-governance-1.1.0-rc.19.zip \| Measure-Object).Count` → `49`；`(Get-Item …).Length` → `282986`；`(Get-FileHash … -Algorithm SHA256).Hash` → `A3AAD8CD…C02F9846`（全文见 [Runbook](docs/插件安装升级-Runbook.md) §8.1） | A |
-| `private`：1.1.0 时为 `"private": true`、未发 npm；1.1.1 起已去 `private` 并首发 npm | `packages/dsh-context-governance/package.json:4`（现为 `"license": "MIT"`；`git show v1.1.0:packages/dsh-context-governance/package.json` 同行为 `"private": true`） | A |
+| `private`：1.1.0 时为 `"private": true`；1.1.1 起已去 `private`（可发布 npm；是否已上架以 registry 为准） | `packages/dsh-context-governance/package.json:4`（现为 `"license": "MIT"`；`git show v1.1.0:packages/dsh-context-governance/package.json` 同行为 `"private": true`） | A |
 | MIT / Copyright | `packages/dsh-context-governance/LICENSE:1`、`:3` | A |
 | Windows 实测；macOS / Linux 未验 | 无真机取数行（本机为 Windows 11）（**需真机**） | C |
 | CP5 任务形态未真机覆盖；第二个 `DSH_HOME` 未覆盖 | 无取数行，靠离线等价覆盖（**需真机**） | C |
