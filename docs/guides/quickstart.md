@@ -41,7 +41,7 @@ PowerShell 5.1 若被 ExecutionPolicy 拦住，用 `powershell -NoProfile -Execu
 
 ## 怎么用？
 
-装完就能用：压缩策略、压缩前保护与回注、审计与状态**默认生效**；**提前压（`early`）默认关**，要显式开启（见下）。
+装完就能用，默认全部开启（**提前压也在内**）；不想让它提前压，按下面两条关掉即可。
 
 - **看状态**：`/cg status`
 - **给这个会话换档**：`/cg profile review`（或 `batch` / `coding` / `research`）

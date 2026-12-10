@@ -1,7 +1,7 @@
 # 提前压（`early`）能力说明
 
 > 本文是 `early` 通道的正式能力口径（判据语言，带代码锚点）。面向「想知道它什么时候动手、依赖什么、失败会看到什么码」的读者。
-> 生效范围：1.1.x。**默认关**，需显式开启。
+> 生效范围：1.1.x。**默认开**（`compact.early.armed` 内置默认 `true`，`src/policy.js:13-16`）；可按全局配置或会话命令关闭。
 
 ## 1. 一句话
 
@@ -12,15 +12,28 @@
 ### 2.1 判定入口
 
 - **主路径**：`turn/end` 事件后，按根串行调用 `check(session)`（`src/compress/root-guards.js:247`、`:269-275`）。
-- **辅路径**：定时检查（`src/compress/early-wiring.js:521-526`）；`armed=false` 时**不排定时器**，无服务/审计副作用。
+- **同一订阅内的补查**：`turn/end` 处理里还会延迟约 50ms 再查一次（`src/compress/early-wiring.js:518-529`），用于让本轮压力读数落定；**不是**独立的周期定时器，`armed=false` 时连这个补查都不排。
 - 判定本身是纯函数 `decideEarly()`（`src/compress/early-gate.js:48-81`），只判断、不触发。
 
-### 2.2 判定顺序（先便宜后昂贵、先硬条件后压力）
+### 2.2 进判定之前的归域门（先过这些，才轮到 2.3 的 12 条）
+
+`check()` 在调用 `decideEarly` 之前，先按顺序判（`early-wiring.js:261-301`），不满足就写一条 `early-skipped` 带对应 `reason` 并返回：
+
+| 门 | 不满足时的 `reason` |
+|---|---|
+| `armed` 为真（默认真；关掉后**完全静默**，连这条 skip 都不写） | — |
+| 取得到该会话的 policy | — |
+| policy `compact.early !== false` | `out-of-scope`（profile `research` 走这里，**不是** `disabled`） |
+| 会话归域判定无 `skipReason` | 该 `skipReason`（如 `no-project-root` / `unmanaged-root`，见 `src/scope.js`） |
+| guard 已挂载 | `guard-unavailable` |
+| guard 非只读 | `read-only` |
+
+### 2.3 判定顺序（先便宜后昂贵、先硬条件后压力）
 
 | # | 判据 | 不满足时的 skip 码 |
 |---|---|---|
-| 1 | policy `compact.early` 允许 | `disabled`（profile `research` 恒为关） |
-| 2 | `armed=true` | `not-armed`（默认就是这个） |
+| 1 | policy `compact.early` 允许 | `disabled`（纯函数层可达；接线层实际由 2.2 的 `out-of-scope` 先拦） |
+| 2 | `armed=true` | `not-armed`（只有显式关掉 `armed` 才会落到这里） |
 | 3 | `turn` 已结束 | `turn-in-progress` |
 | 4 | agent 已 idle | `not-idle` |
 | 5 | 当前无进行中的压缩周期 | `compaction-in-progress` |
@@ -35,20 +48,20 @@
 
 阈值 `at` 即 `compact.at`，默认 **0.60**（可调 0.20 ~ `native−0.02`）；第 12 条是「接近宿主原生点时让位」，宁可不压，也不与宿主抢。
 
-### 2.3 动手前的最后一道门
+### 2.4 动手前的最后一道门
 
-`force` 之后、调用 `compactNow` 之前，必须先做 **preProtect 预写保护 journal**（`early-wiring.js:367-385`）；`preProtect.ok !== true` 时**不调用** `compactNow`（门禁 7：宁可这次不压，也不能压了没保护）。
+`force` 之后、调用 `compactNow` 之前，必须先做 **preProtect 预写保护 journal**（`early-wiring.js:367-391`）；`preProtect.ok !== true` 时**不调用** `compactNow`，并写 `early-skipped`（reason=`protection-prewrite-failed`）——门禁 7：宁可这次不压，也不能压了没保护。
 
 ## 3. 前置 `turnEnded && agentIdle` 的两层含义
 
-需求与设计口径是「前置 `turnEnded && agentIdle`，否则 `not-idle`」（`early-gate.js:66-67`；执行器侧 `early.js:72` 也会再判一次，合成 `not-idle`）。
+设计口径是「前置 `turnEnded && agentIdle`，否则不算 idle」（`early-gate.js:66-67`：`turn` 未结束落 `turn-in-progress`、非 idle 落 `not-idle`；执行器侧 `early.js:72` 再判一次，合成 `not-idle`）。
 
 **接线层的事实要说清**：自动路径（`turn/end` 后）**恒传 `turnEnded: true, agentIdle: true`**（`early-wiring.js:338-341`、`:401-403`），因为「`turn/end` 已到」是事实，而「agent 已 idle」是**假设**、不是测量。真正的兜底在宿主：
 
 - 假设成立 → `compactNow` 接受 → `early-forced`；
 - 假设不成立（宿主认为还忙）→ 宿主抛 `ManualCompactionError('busy')` → 记为 `early-aborted`（**不是** `not-idle`）。
 
-所以真机上「想压但没压成」最常见的一条是 `early-aborted`，不是 `not-idle`。**手动/其它调用方**若显式传 `turnEnded=false` 或 `agentIdle=false`，才会拿到 `not-idle`。
+所以真机上「想压但没压成」常见的一条是 `early-aborted`，而不是 `not-idle`（后者在自动路径基本不可达，只对显式传 `turnEnded=false`/`agentIdle=false` 的调用方可达）。
 
 ## 4. 依赖（**不是** `ctx.compaction`）
 
@@ -62,15 +75,16 @@
 
 ## 5. `armed` 开关
 
-- **默认关**（`src/policy.js:15-16`；`early.js:48` 执行器默认 `armed=false`）。
-- 来源三分，`/cg status` 的 `early=` 字段会标出来源与开关态：`on (default|config|session)` / `off (…)`（`src/policy.js:340-358`）。`last-early:` 单独一行，显示上一次 early 事件（`src/commands/cg-status.js:103-110`）。
-- 开启：插件配置 `compact.early.armed=true`（重启生效）；或会话内 `/cg compact arm`（`src/commands/cg-status.js:952-967`，同时写 `early-armed` 审计），`/cg compact disarm` 反向。
+- **内置默认 `true`（开）**：`src/policy.js:13-16` 的 `POLICY_DEFAULTS` 里 `'compact.early.armed': true`；接线侧 `getArmed` 直接取该 policy 值（`src/index.js:1587-1590`）。
+- **别把函数默认参数当产品默认**：`early-gate.js:50` 与 `early.js:48` 里的 `armed = false` 只是**纯函数/执行器的入参默认**；接线层恒传 `armed: true` 且以 policy 为闸（`early-wiring.js:263`、`:338`）。历史注释（`early-gate.js:4-5`「armed=false（默认）… 打开 armed 是用户的单独批准项，不在接线本轮」）是 0.2.2 **接线阶段**的话，0.2.4 起已启用默认开，**该注释不作数**。
+- **关闭方式**：插件配置 `compact.early.armed=false`（重启生效）；或会话内 `/cg compact disarm`（`src/commands/cg-status.js:952-967`，落会话层并写 `early-disarmed` 审计），`/cg compact arm` 反向。`/cg set` **不能**改这个键（只能会话命令或配置）。
+- **来源三分**：`/cg status` 的 `early=` 字段标出开关态与来源 `on (default|config|session)` / `off (…)`（`src/policy.js:340-358`）；`last-early:` 单独一行，显示上一次 early 事件（`src/commands/cg-status.js:103-110`）。
 - **项目层不得设置 `armed`**：项目配置出现该键一律不生效，且**不清空整层**（防恶意仓库用一个越权键作废整层配置，`src/policy.js:180-186`）。
-- `armed=false` 时接线**完全静默**：不审计、不取 agent/引擎、不调用、不排定时器（`early-wiring.js:262-263`）。
+- **关掉后完全静默**：不审计、不取 agent/引擎、不调用、不排补查（`early-wiring.js:262-263`）。
 
 ## 6. 结果与原因码
 
-判定通过并真的发起后，结果落到三种审计事件之一（`early-wiring.js:496-510`）：
+判定通过并真的发起后，结果落到三种审计事件之一（`early-wiring.js:496-515`）：
 
 | 事件 | 含义 | 判定依据 |
 |---|---|---|
@@ -81,7 +95,9 @@
 其余相关审计（同一通道，便于对账）：
 
 - `early-decision`：每次候选决策一条（含 `effective`/`threshold`/`native` 等，`early-wiring.js:352`）；
-- `early-skipped`：判定为 skip 时带 `reason`（即第 2.2 节的 12 个码之一）；
+- `early-skipped`：skip 时带 `reason`。**两类来源**：
+  - **归域门**（2.2 节，判定之前）：`out-of-scope`、scope 的 `skipReason`（如 `no-project-root`/`unmanaged-root`）、`guard-unavailable`、`read-only`；
+  - **判定门**（2.3 节，12 个码）+ `protection-prewrite-failed`（2.4 节）。
 - `early-report-wait`：等本 cycle 报告未命中的诊断行，`reason=timeout|mismatch|error`（`src/audit.js:263`）；
 - `early-forced-reconciled`：报告迟到后按同 session+cycle 追加的回填行，**不改写** `early-forced` 主记录；
 - `early-start-timeout` / `early-start-reused` / `early-start-missing`：预写 journal 的三态（超时只标 unknown、复用、缺失）；
@@ -91,7 +107,8 @@
 
 ## 7. 已知限制
 
-1. **`early-auto` 真机尚未触发验证**（C 档未做）：代码与隔离环境用例齐，但「真机真的压了一次」这一步要在装机后补。在补完之前，本文只承诺设计口径，不承诺真机收益。
+1. **真机已触发过，但「闭合」未全验**：桌面真机自 0.2.2 起已有多次 `early-forced accepted=true`（`REQUIREMENTS.md:599` 记 2026-10-25 三次与 1.0 代码两次；`docs/review-0.2.4-提前压启用.md:75,110` 记 0.2.4 启用时的真实触发）；任务单口径为审计已见 17 次（最近 2026-11-30）。**未验的是闭合链**——`early-forced-reconciled`（报告迟到回填）与 `early-aborted`（宿主 busy 路径）尚无真机样本。
 2. **收益没有 A/B 量化**：机制上能更早释放上下文，但「到底省了多少」无实测数据；单次压缩有少量重建开销（约 3.4KB/次）。
-3. **profile `research` 恒关**：`compact.early=false`，`/cg status` 显示 `off (policy:…)`。
+3. **profile `research` 恒关**：`compact.early=false`，`/cg status` 显示 `off (policy:…)`；接线层落 `early-skipped`（reason=`out-of-scope`）。
 4. **阈值落点不可用时整条通道显示关**：`compact.at` 被层拒绝回落等情况下，`early=` 显示 `off (<reason>)` 而不是 `on`（`src/policy.js:340-358`），避免「显示了 on 却永远不触发」。
+5. **`trigger=manual` 不代表用户手动压**：走宿主 `compactNow` API 的调用都被标 `manual`，插件的提前压显式传 `'early-auto'`（`docs/review-0.2.4-提前压启用.md:80`）；解读审计时不要据此写「用户手动压过」。
