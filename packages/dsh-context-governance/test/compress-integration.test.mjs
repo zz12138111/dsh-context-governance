@@ -15,7 +15,7 @@ class BasicCompactionEngine {
   compactRegion() {}
 }
 
-function makeCtx(compaction, { withOn = true } = {}) {
+function makeCtx(compaction, { withOn = true, laxCompaction = undefined, laxThrows = false } = {}) {
   const handlers = [];
   const disposers = [];
   const registered = [];
@@ -39,7 +39,15 @@ function makeCtx(compaction, { withOn = true } = {}) {
       return () => {};
     };
   }
-  ctx.get = (name) => (name === 'compaction' ? compaction : undefined);
+  // 1.1.1 R3：支持“strict 不可见 / lax 可见”的两段探测，用于覆盖 provider-scope-invisible。
+  ctx.get = (name, strict) => {
+    if (name !== 'compaction') return undefined;
+    if (strict === false) {
+      if (laxThrows) throw new Error('strict=false unsupported');
+      return laxCompaction === undefined ? compaction : laxCompaction;
+    }
+    return compaction;
+  };
   return ctx;
 }
 
@@ -237,6 +245,52 @@ test('apply：provider 不可见也一定执行，并写 warn + 诊断行（不�
     assert.match(text, /compaction-service=absent\(token=compaction\)/);
     assert.match(text, /warning=provider-not-mounted/);
     assert.equal(text.includes('mem_write'), false);
+  } finally {
+    for (const dispose of ctx.disposers) await dispose();
+    await fs.rm(rootDir, { recursive: true, force: true });
+  }
+});
+
+// 1.1.1 R3 条件项：lax 探测可见（`obj…`）但 strict 不可见 → 必须判 provider-scope-invisible。
+// 若派生退化成“永远 not-mounted”，这条会红——这正是 R3 的核心区分点。
+test('1.1.1/R3 apply：strict 不可见但 lax=obj → provider-scope-invisible（两码可分辨）', async () => {
+  const rootDir = await tempDir();
+  const logFile = path.join(rootDir, 'memory', 'governance', 'governance.log');
+  const ctx = makeCtx(undefined, { laxCompaction: { dispatch() {} } });
+  try {
+    await apply(ctx, {
+      projectRoot: rootDir,
+      project: 'test-project',
+      compression: { enabled: true, hostVersion: '0.2.1-rc.3', backendVersion: '' },
+      diagnostics: { logFile },
+    });
+    assert.ok(
+      ctx.warnings.some((warning) => warning.includes('cause=provider-scope-invisible') && warning.includes('lax=obj')),
+      `warn 必须带 cause=provider-scope-invisible 与 lax=obj，实际 warnings=${JSON.stringify(ctx.warnings)}`,
+    );
+    const text = await fs.readFile(logFile, 'utf8');
+    assert.match(text, /compaction-service=absent\(token=compaction\)/);
+    assert.match(text, /warning=provider-scope-invisible/);
+  } finally {
+    for (const dispose of ctx.disposers) await dispose();
+    await fs.rm(rootDir, { recursive: true, force: true });
+  }
+});
+
+// 1.1.1 R3：lax 探测抛错（宿主不支持 strict=false）→ unknown 归 provider-not-mounted，日志带 lax=unknown。
+test('1.1.1/R3 apply：lax 探测抛错 → provider-not-mounted（日志留 lax=unknown）', async () => {
+  const rootDir = await tempDir();
+  const ctx = makeCtx(undefined, { laxThrows: true });
+  try {
+    await apply(ctx, {
+      projectRoot: rootDir,
+      project: 'test-project',
+      compression: { enabled: true, hostVersion: '0.2.1-rc.3', backendVersion: '' },
+    });
+    assert.ok(
+      ctx.warnings.some((warning) => warning.includes('cause=provider-not-mounted') && warning.includes('lax=unknown')),
+      `warn 必须带 cause=provider-not-mounted 与 lax=unknown，实际 warnings=${JSON.stringify(ctx.warnings)}`,
+    );
   } finally {
     for (const dispose of ctx.disposers) await dispose();
     await fs.rm(rootDir, { recursive: true, force: true });
