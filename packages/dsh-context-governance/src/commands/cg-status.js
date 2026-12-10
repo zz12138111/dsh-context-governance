@@ -109,7 +109,7 @@ function formatEarlyStatus(earlyStatus) {
   return `last-early: ${event}${reason}${effective}${at}`;
 }
 
-function statusText({ store, guard, audit, rootAudit = null, rootsView = null, rootCounts = null, poolStats = null, diagnosticsLogFile = null, diagnosticsError = null, now, policy = null, earlyStatus = null, sessionId = null, rootInfo = null, identity = null, userStore = null }) {
+function statusText({ store, guard, audit, rootAudit = null, rootsView = null, rootCounts = null, poolStats = null, diagnosticsLogFile = null, diagnosticsError = null, now, policy = null, earlyStatus = null, providerStatus = null, sessionId = null, rootInfo = null, identity = null, userStore = null }) {
   const lines = [];
   const status = guard?.status ?? null;
   lines.push('context-governance status');
@@ -172,6 +172,14 @@ function statusText({ store, guard, audit, rootAudit = null, rootsView = null, r
     }
   }
   lines.push(formatEarlyStatus(earlyStatus));
+  // 1.1.1 R3：provider 可见性口径（唯一主判据行）。只描述「是否可见」，不暗示前向保护缺失。
+  //   格式由需求冻结：present 不带方括号；absent 方括号内只允许两个原因码。
+  if (providerStatus !== null && providerStatus !== undefined) {
+    const cause = providerStatus.state === 'absent' && typeof providerStatus.cause === 'string'
+      ? `[${providerStatus.cause}]`
+      : '';
+    lines.push(`provider: ${providerStatus.state}${cause} (early=agentPresets, guard=event)`);
+  }
   if (status === null) {
     lines.push('compression: disabled (observer not mounted)');
   } else {
@@ -376,6 +384,8 @@ function rootsStatusLines({ rootsView = null, rootCounts = null }) {
  * @param {{store?:object|null, guard?:object|null, getGuard?:() => object|null, audit?:object|null, now?:() => Date}} options
  */
 export function createStatusCommand({ store = null, guard = null, getGuard = null, audit = null, rootAudit = null, policy = null, now = () => new Date(), logger = null, getEarlyStatus = null, getEarlyStatusForSession = null, getPolicyForSession = null, getStoreForSession = null, getAuditForSession = null, sessionIdOf = defaultSessionIdOf, getRootInfo = null, getPersistenceIdentity = null, getRootsView = null, getRootCounts = null, getPoolStats = null, getDiagnosticsLogFile = null, getDiagnosticsError = null,
+  // 1.1.1 R3：provider 可见性口径（返回 `{state:'present'|'absent', cause:null|'provider-not-mounted'|'provider-scope-invisible'}`）。
+  getProviderStatus = null,
   // rc.10：会话记忆审计共享去重器 + 会话根解析（`/cg memory` 的 root/rootId 与 miss 去重）+ home 可注入。
   auditMemoryEvent = null, resolveSessionRoot = null, home = null, getUserStoreDir = null } = {}) {
   const policyFor = (sessionId) => {
@@ -1064,6 +1074,7 @@ export function createStatusCommand({ store = null, guard = null, getGuard = nul
             now,
             policy: policyFor(sessionId),
             earlyStatus: earlyStatusFor(sessionId),
+            providerStatus: typeof getProviderStatus === 'function' ? getProviderStatus() : null,
             sessionId,
             rootInfo,
             identity,

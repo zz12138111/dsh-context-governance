@@ -449,7 +449,8 @@ test('S6 后端不可用/配置非法：回退或插件不加载，DSH 正常', 
       compression: { enabled: true, hostVersion: '0.2.1-rc.3', backendVersion: '' },
     });
     assert.equal(ctx.handlers.filter((item) => item.event === 'session/event').length, 1, 'P3：guard/early 共用 RootGuardPool 的唯一订阅');
-    assert.ok(ctx.logs.some(([level, message]) => level === 'warn' && message.includes('compaction service')));
+    // 1.1.1 R3：措辞改为「provider not visible」（带原因码），"仍装载 + 有 warn"的原意不变。
+    assert.ok(ctx.logs.some(([level, message]) => level === 'warn' && message.includes('compaction provider not visible')));
   } finally {
     for (const entry of ctx.handlers) entry.handler = entry.handler; // no-op to keep refs
     await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});

@@ -1228,10 +1228,22 @@ let policyState = buildPolicyState(mergePluginPolicy(config), {
       compactionProbe = null;
     }
     const compactionService = compactionProbe === null ? 'absent' : 'present';
+    // 1.1.1 R3：原因码只描述「provider 是否可见」，**不暗示前向保护缺失**（guard/early 不受其影响）。
+    // 判据源复用 capabilities.js 的 lax 探测（`get.compaction(strict=false)`）：
+    //   obj…                    → 有实现但未对本 scope active  → provider-scope-invisible
+    //   undefined/unknown/no-get → 本 scope 无可见 provider    → provider-not-mounted
+    //   （unknown 归 not-mounted 时不冒充"不可见"，但日志保留 lax 原值可供举证）
+    const compactionLaxEntry = capability.entries.find(([name]) => name === 'get.compaction(strict=false)');
+    const compactionLax = compactionLaxEntry === undefined ? 'absent' : compactionLaxEntry[1];
+    const compactionCause = compactionService === 'present'
+      ? null
+      : (typeof compactionLax === 'string' && compactionLax.startsWith('obj')
+        ? 'provider-scope-invisible'
+        : 'provider-not-mounted');
     if (config.compression.enabled && compactionService === 'absent') {
       ctx.logger?.warn?.(
-        '[context-governance] compaction service not mounted/visible (token="compaction"); ' +
-        'provider path unavailable, event-level perception via session/event remains active',
+        `[context-governance] compaction provider not visible (cause=${compactionCause} lax=${compactionLax}); ` +
+        'event-level perception via session/event stays active; guard/early are unaffected by provider visibility',
       );
     }
     if (config.compression.enabled && !capability.eventApi) {
@@ -1746,7 +1758,7 @@ let policyState = buildPolicyState(mergePluginPolicy(config), {
         eventApi: capability.eventApi ? 'on' : 'off',
         auditFile: guard?.auditLog?.file ?? '',
         readOnly: guard?.readOnlyReason ?? storeReadOnlyReason ?? '',
-        warning: compactionService === 'absent' && config.compression.enabled ? 'provider-unavailable' : '',
+        warning: config.compression.enabled && compactionCause !== null ? compactionCause : '',
       }));
       if (!ok) ctx.logger?.warn?.(`[context-governance] diagnostics log is not writable: ${config.diagnostics.logFile}`);
     }
@@ -1814,6 +1826,12 @@ let policyState = buildPolicyState(mergePluginPolicy(config), {
       getGuardPoolStats: () => (guardPool === null ? null : guardPool.stats()),
       getDiagnosticsLogFile: () => config.diagnostics.logFile,
       getDiagnosticsError: () => rootInfo.diagnosticsError,
+      // 1.1.1 R3：provider 可见性（/cg status 唯一主判据行）。只报可见性，不报"保护是否缺失"。
+      getProviderStatus: () => ({
+        state: compactionService,
+        cause: compactionService === 'present' ? null : compactionCause,
+        lax: compactionLax,
+      }),
       // rc.10：`/cg memory ...` 的 miss 审计与 `mem_*`/header 共用同一个去重器（同 key 只 1 行）。
       auditMemoryEvent,
       // rc.10：`/cg memory ...` 的根用**已解析的 root/rootId**（旧实现读 `policy.projectRoot`，该字段不存在）。

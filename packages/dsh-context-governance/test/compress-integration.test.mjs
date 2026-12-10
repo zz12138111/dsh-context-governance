@@ -222,7 +222,9 @@ test('apply：provider 不可见也一定执行，并写 warn + 诊断行（不�
     });
     assert.deepEqual(ctx.registered, ['mem_write', 'mem_query']);
     assert.equal(ctx.handlers.filter((item) => item.event === 'session/event').length, 1, 'P3：guard/early 共用 RootGuardPool 的唯一订阅');
-    assert.ok(ctx.warnings.some((warning) => warning.includes('compaction service') && warning.includes('token="compaction"')));
+    // 1.1.1 R3：措辞改为「provider 不可见 + 原因码」，不再用 `compaction service`/`token="compaction"` 字样，
+    // 但"不静默"的原意不变——warn 必须出现且带原因码。
+    assert.ok(ctx.warnings.some((warning) => warning.includes('compaction provider not visible') && warning.includes('cause=provider-not-mounted')));
     const text = await fs.readFile(logFile, 'utf8');
     assert.match(text, new RegExp(`governance capability@apply version=${versionText}`));
     assert.match(text, /probe=on=fn/);
@@ -233,7 +235,7 @@ test('apply：provider 不可见也一定执行，并写 warn + 诊断行（不�
     assert.match(text, /event-api=on/);
     assert.match(text, /audit=.*audit\.jsonl/);
     assert.match(text, /compaction-service=absent\(token=compaction\)/);
-    assert.match(text, /warning=provider-unavailable/);
+    assert.match(text, /warning=provider-not-mounted/);
     assert.equal(text.includes('mem_write'), false);
   } finally {
     for (const dispose of ctx.disposers) await dispose();
