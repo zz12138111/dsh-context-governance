@@ -120,7 +120,9 @@ test('C1 区间单一真源：engines.dsh === DEFAULT_MATRIX.host.join(" || ")�
   // 引擎串含 `||`，不得喂给 satisfiesRange（其不支持 `||`，会恒 false）。
   assert.equal(satisfiesRange('0.2.2-rc.3', manifest.engines.dsh), false);
   assert.equal(satisfiesRange('0.2.2-rc.3', DEFAULT_MATRIX.host[1]), true);
-  assert.equal(manifest.version, '1.1.1');
+  // 精确版本同值不在单测承担：它由 R7/§9a 的四处同值核对（package.json / tag / Release 标题 / README）
+  // 与 `npm view` 保证。此处只校验 SemVer 形态，避免每次升版触发机械改断言（需求 2026-12-10 裁 B）。
+  assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
 });
 
 test('context-zip backend=unknown：只告警，不把自检判死', () => {
