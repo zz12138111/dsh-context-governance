@@ -8,7 +8,9 @@
  *   4. 报告 zip 大小与 SHA256。
  *
  * 为什么：zip 是用户实际拿到的东西，`npm pack` 的清单/CRLF 转换都可能与树不一致；
- *   只报"打包成功"不算证据。归一 CRLF 是因为 npm pack 在 Windows 上统一转 LF。
+ *   只报"打包成功"不算证据。归一 CRLF 是因为根 `.gitattributes` 的 `*.ps1 text eol=crlf`
+ *   使导出树/zip/tgz 里的 `install.ps1` 为 CRLF+BOM，而 commit blob 是纯 LF，故两侧必差一档 EOL。
+ *   （注意：**不是** `npm pack` 转的——本机 npm 11.19.0 实测不转 LF，tgz 内仍是 CRLF 25,401 B。）
  *
  * 用法：node analysis\dsh-021-turn-cursor\tools\verify-package.mjs --ref 87794f2 \
  *         --zip dist\dsh-context-governance-1.1.0-rc.12.zip

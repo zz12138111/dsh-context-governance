@@ -32,6 +32,8 @@ secrets/
 _secrets/
 token*
 credentials*
+# 点文件形式的凭据（`.credentials.yaml` 一类；上面的 `credentials*` 不覆盖前导点）
+.credentials*
 
 # 系统
 Thumbs.db
@@ -43,3 +45,8 @@ memory/governance.bak-*
 
 # 跑测派生输出（可由 tests\probe-*/run-at-commit.mjs 按 commit 重跑；报告证据见 TEST-*.md）
 tests/probe-*/out-*.txt
+# 按 commit 导出的整树副本（= 仓库自身的重复拷贝，绝不入库；重跑即可再生）
+tests/probe-*/tree/
+tests/probe-*/*/tree/
+# 隔离实例临时目录（state/audit/session 编码/profile 副本；脚本可重跑，不入库）
+tests/probe-*/instances/

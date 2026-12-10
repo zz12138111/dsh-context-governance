@@ -8,8 +8,8 @@
 
 | 项 | 值 |
 |---|---|
-| zip | `dist\dsh-context-governance-1.1.1.zip`（**50 条目** / 295,438 B / SHA256 `CF1C44A1A97B17C937CD52951A2B4C597625C827FD0FD16D293B49BD26F7601D`） |
-| tarball | `dist\dsh-context-governance-1.1.1.tgz`（50 条目 / 262,432 B / SHA256 `A5C61D58FFDF12548939D39259200643C83F0BEA4F38079AD66127F2E424EC5C`） |
+| zip | `dist\dsh-context-governance-1.1.1.zip`（**50 条目** / 295,595 B / SHA256 `EB11FC51B051B4F7D9702AF7440B83BAFDC51468ED0F90DDCC517DE8E7F5BB9F`） |
+| tarball | `dist\dsh-context-governance-1.1.1.tgz`（50 条目 / 262,578 B / SHA256 `F1EE4D3F681BBE9BCE216D84AD83A8394B6BFC15C07ABE4C9E9FA9EEDD0CEB2F`） |
 
 **解包**（建议解到工作区外的临时目录，便于回滚时直接删）：
 
@@ -18,6 +18,9 @@ Expand-Archive -Path 'D:\DS-PROJECT\DSH插件开发\dist\dsh-context-governance-
 Get-ChildItem 'D:\tmp\cg-1.1.1\dsh-context-governance' | Select-Object Name
 # 期望看到：install.ps1 / package.json / cordis.patch.yml / README.md / LICENSE / lib / src
 ```
+
+> **⚠ 重装 / 覆盖安装必读（2026-12-11）**：本机现存解包树 `dist\unpacked\1.1.1\` 是 **1.1.1 第一版**（包内 `README.md:21` 仍为旧句，不是本版措辞）。**必须用本版新 zip 重新解包**（或解到新路径再改 `-PluginDir`）；直接沿用旧解包树会让装机树停在旧文本，**「装机树 ＝ 发布树」不成立**。
+> 解包后须核三件：① 新 zip `SHA256 = EB11FC51B051B4F7D9702AF7440B83BAFDC51468ED0F90DDCC517DE8E7F5BB9F`（295,595 B）；② 解出 **50 文件**；③ 解包树与新 zip 逐文件一致（无多无少、内容同）。
 
 ## 1. 装前备份（**先做，出问题靠它回退**）
 
@@ -110,14 +113,14 @@ Select-String -Path $audit -Pattern 'protection-write|reinjection|compaction-cos
 (Get-FileHash 'D:\DS-PROJECT\DSH插件开发\dist\dsh-context-governance-1.1.1.zip' -Algorithm SHA256).Hash
 (Get-FileHash 'D:\DS-PROJECT\DSH插件开发\dist\dsh-context-governance-1.1.1.tgz' -Algorithm SHA256).Hash
 ```
-- **期望**：`CF1C44A1…601D` / `A5C61D58…EC5C`；两侧各 50 条目、逐文件一致（审核已核 `onlyInZip=0/onlyInTarball=0/contentDiffs=0`）
+- **期望**：`EB11FC51…BB9F` / `F1EE4D3F…EB2F`；两侧各 50 条目、逐文件一致（审核已核 `onlyInZip=0/onlyInTarball=0/rawContentDiffs=0/normContentDiffs=0`）
 - 注意：`install.ps1` 包内为 CRLF（25,401 B）、commit blob 为 LF（24,715 B），**内容相同**（EOL 归一口径，详见发布说明 §1）
 
 ### 硬线 5 — 文档索引表在册、A 档缺失 0
 ```powershell
 Get-Content 'D:\DS-PROJECT\DSH插件开发\analysis\dsh-021-turn-cursor\放行清单-1.1.1.md' -TotalCount 40
 ```
-- **期望**：§1 表 8 份全建索引、`A 档缺失` 列全为 **0**；合计 `200 条 / A158·B25·C17`
+- **期望**：§1 表 8 份全建索引、`A 档缺失` 列全为 **0**；合计 `200 条 / A157·B26·C17`（2026-12-11：包 `README:261` 由 A 降 B，故 A158→157、B25→26）
 
 ## 5. 回滚（任一步不对就退回）
 
