@@ -1,8 +1,8 @@
 # 真插件安装/升级 Runbook（`dsh-context-governance`）
 
 > 状态：**1.0 已执行（2026-10-26：隔离 profile 装/卸/回滚全过；见 `analysis/req-20261025-12/1.0-10条-复验/08-install/`）**。本文档由 00/用户照着操作；开发会话不安装、不重启、不改 `cordis.patch.yml`。
-> 适用：DSH Desktop `0.2.1-rc.3`（asar；旧运行缓存可能显示 rc.2），profile 目录 = `<profile-dir>`（例如 `$DSH_HOME/profiles/desktop`）。
-> 改动依据：2026-10-25 实测——`dsh plugin add` 会 prune（`Packages: -33`）、把 compression redirect 挪进 `node_modules\.ignored`、并用 `link:` 写 lock；本 Runbook **完全绕开 pnpm**。
+> 适用：DSH Desktop `0.2.1-rc.3`（asar；旧运行缓存可能显示 rc.2；**1.1.0 起 `engines.dsh` 为双区间**，见 `packages/dsh-context-governance/package.json:43`；本文步骤在 `0.2.1-rc.3` 实测），profile 目录 = `<profile-dir>`（例如 `$DSH_HOME/profiles/desktop`）。
+> 改动依据：2026-10-25 实测——`dsh plugin add` 会 prune（`Packages: -33`）、把 compression redirect 挪进 `node_modules\.ignored`、并用 `link:` 写 lock；本 Runbook **完全绕开 pnpm**。**该次实测的终端输出未随仓归档**（B 档历史读数）。
 > 相关：架构 §10“安装/升级约束”；`packages/dsh-context-governance/cordis.patch.yml`；`packages/cg-stub/README.md`（redirect 恢复脚本）。
 >
 > 路径约定：`<repo>` = 本插件源码/发布包所在目录；`<profile-dir>` = 目标 profile；`<shared>` = 校验脚本目录。
@@ -86,7 +86,7 @@
 - 兼容回滚：`v0.2.1`（tag `f585434`）单根 ws-a 启动，只读 v1；**不是完整/多根回滚**。
 - 收尾：三个 profile 删除、18769/18770/18771 无监听、无 `p4-*` 进程、worktree 移除；desktop 配置字段不变（进程 ID 有宿主子进程抖动，未改配置）。
 - **未验/不声称**：orphaned 无真机样本（引用 B2d）；EBUSY 三连前有两次瞬时失败；`/compact` 有 `compaction-loss`，不写“保护全过”；configRoot `primaryRoot=null`（计划原写 outer 与 P1 冲突）。
-- 证据：`analysis/req-20261025-12/P4-drill-20261026-200123/`；报告 `docs/发布演练-安装卸载回滚.md`。
+- 证据：`analysis/req-20261025-12/P4-drill-20261026-200123/`（**该目录现存 1 个文件 `P4-复签-20261026.md`**；本节 deps/bundles 计数、14→14、106 bytes、6→6、108 bytes 的**原始读数未随仓归档**）→ **本节为 B 档历史读数，不可复跑**；报告 `docs/发布演练-安装卸载回滚.md`。
 
 ---
 
@@ -254,7 +254,8 @@ function Get-CgProfileState {
     pluginBundle = @($m.dsh.profile.bundles) -contains 'dsh-context-governance'
   }
 }
-Get-CgProfileState | Format-List      # 14 / 17 / 0.1.0-context-zip / True / True
+Get-CgProfileState | Format-List      # 本机样例值：14 / 17 / 0.1.0-context-zip / True / True
+                                      # 非通用断言——以「装前快照 +1」为准（见 §2/§3）；样例值随本机已装件数变化
 pwsh -NoProfile -File '<shared>\check-env.ps1'
 ```
 
@@ -372,6 +373,14 @@ DSH 启动失败诊断：CLI 路径会写 `%USERPROFILE%\.dsh\logs\startup-*.log
 5. 若 `cordis.patch.yml` 的 config 变了：随包生效，重启即可；**不要**在 profile patch 里重复插入同一 `id`。
 6. 升级同样执行 §5 的装后自检；不需要 pnpm。
 
+### 8.1 从 1.1.1 起：发布面回滚（npm / Release / 装机；`REQ-20261210-01` R8）
+
+发布一旦执行，回滚只走下面三条，**不得删版本、不得改写已发附件**；发布顺序与检查项见 `analysis\dsh-021-turn-cursor\出包必跑清单-常驻.md` §9a。
+
+1. **npm 发错** → 只能 `npm deprecate dsh-context-governance@<坏版本> "<原因+日期>"`，修复只出下一个 patch（如 `1.1.2`）；**禁止 `npm unpublish`、禁止删版本**。deprecate 后到下一版发布之间，本机安装一律回到 §4 的 `file:`／junction 路径（不走 npm）。
+2. **Release 附件** → 保留留痕，不删、不覆盖；说明写错只能**追加更正段落**（注明原因与时间），历史附件与其 SHA256 一并保留。
+3. **装机回滚** → 重装 **`1.1.0`**（tag 树 `624db37` / rc.19 包 `dsh-context-governance-1.1.0-rc.19.zip`，282,986 B / SHA256 `A3AAD8CDDFE0C4E8F2202A16BE755DD4DDF1A7659DE0D22E993C6462C02F9846`），走 §8 升级流程 + §5 自检；更早基线 = `v1.0.3`（commit `9d62299`）。**记忆与审计不删**（回滚不回写旧根、不迁移数据）。
+
 ---
 
 ## 9. 装完自检清单（打勾）
@@ -402,3 +411,43 @@ DSH 启动失败诊断：CLI 路径会写 `%USERPROFILE%\.dsh\logs\startup-*.log
 - `dsh plugin add` 的副作用来自 2026-10-25 实测：prune、redirect 移入 `.ignored`、lock 写 `link:`。
 - junction 解析已用临时目录验证：`createRequire(...).resolve` + ESM `import` 均通过。
 - BOM 事故：PS 5.1 `Set-Content -Encoding UTF8` 写 BOM → DSH `JSON.parse` 失败 → `workspaceRegistry`/`workspaceController` 挂起；本 Runbook 所有写 JSON 的地方都走 Node `fs.writeFileSync(...,'utf8')` 或 `[IO.File]::WriteAllText` + `UTF8Encoding(false)`。
+
+---
+
+## 11. 证据索引
+
+> **A** = 可复跑命令+输出行 / 可打开的 `文件:行`；**B** = 历史读数或负命题，**非可复跑**；**C** = 环境前置，**未验证/需真机/当刻状态**。**档位列只写单字母**。
+> 覆盖范围：本文的**事实性陈述**（路径、默认值、脚本行为、历史读数分级）。**操作步骤本身不列入**（§3–§7 是让人照着做的指令，不是待核验断言）。
+> 行号基准 **HEAD `5800ad1`**；⚠️ `install.ps1` **不在 `v1.1.0` tag 树内**（`0640cd8` 才加入）。
+
+| 本文陈述 | 支撑 | 档位 |
+|---|---|---|
+| 1.0 装/卸/回滚已在隔离 profile 执行过 | `analysis/req-20261025-12/1.0-10条-复验/08-install/` 目录在库内（含 `rollback/`） | A |
+| `engines.dsh` 1.1.0 起为双区间 | `packages/dsh-context-governance/package.json:43` | A |
+| `install.ps1` 写 `dependencies[…]="file:…"` | `install.ps1:459`（值构造）+ `:596`（写入） | A |
+| `install.ps1` 追加 `dsh.profile.bundles`（幂等：`bundleCount -eq 0` 才加） | `install.ps1:601`、`:617-618` | A |
+| `install.ps1` 建 junction | `install.ps1:578` | A |
+| 只在内容变化时备份 `package.json.bak-<时间戳>` | `install.ps1:534`（`$jsonWillChange`）、`:585-588` | A |
+| 非 junction 的真实目录只报错、不删除 | `install.ps1:494`（规划期冲突）+ `:300`（删除期兜底） | A |
+| 默认 profile 推导 `$env:DSH_HOME\profiles\desktop` → `~\.dsh\profiles\desktop` | `install.ps1:373-378` | A |
+| `-ProfileDir` / `-Uninstall` / `-DryRun` / `-PluginDir` 参数存在 | `install.ps1:56-60`（`param` 块） | A |
+| 装后 deps +1 / bundles +1（语义） | `install.ps1:596`（新增/覆盖单个键）、`:617`（追加一项） | A |
+| 装后 deps/bundles 实测读数 | 见 §2.1；**原始读数未随仓归档** | B |
+| state v2 文件 `root-state-<profile>.json`、v1 迁移留 `.v1.bak` | `src/root-state.js`（`loadStateV2`）；迁移与备份命名在该文件内 | A |
+| 回滚包 tag `v0.2.1` = `f585434` | `git rev-parse v0.2.1^{commit}`；证据 `analysis/req-20261025-12/1.0-10条-复验/08-install/rollback/` | A |
+| 重装 1.1.0 的锚：tag 树 `624db37` / rc.19 包 / 282,986 B / SHA256 全文 | `git cat-file -p v1.1.0`；`(Get-FileHash dist\dsh-context-governance-1.1.0-rc.19.zip -Algorithm SHA256).Hash` → `A3AAD8CD…C02F9846` | A |
+| npm 回滚只能 `deprecate`，不得 `unpublish`/删版本 | 命令可复跑（需 token）；口径见 `analysis\dsh-021-turn-cursor\出包必跑清单-常驻.md` §9a | A |
+| `memory/governance/` 已被 `.gitignore` 忽略 | `.gitignore:22` | A |
+| `cg-stub` 恢复脚本存在 | `packages/cg-stub/README.md`（`Test-Path` True） | A |
+| 宿主版本读法：`resources/app.asar` 的 `package.json` 或 `dsh --version` | 命令可复跑 | A |
+| 全量测试现状 | `cd packages/dsh-context-governance; node --test "test/*.test.mjs"` → `pass 705 / fail 0` | A |
+| `npm pack --dry-run --json` 当前 files 面 | `packages/dsh-context-governance/package.json:24-29`（`src`、`lib/client.js`、`README.md`、`cordis.patch.yml`）；1.1.1 拟追加 `install.ps1` | A |
+| `dsh plugin add` 会 prune（`Packages: -33`）、挪 redirect、写 `link:` | 2026-10-25 实测；**终端输出未随仓归档** | B |
+| §2.1 P4 演练读数（deps 0→1、bundles 2→3、14→14、106 B、6→6、108 B） | `P4-drill-20261026-200123/` 现存仅 1 个 md，**原始读数未归档** | B |
+| §10 `cg-stub` 验证 3–5 次 apply | 无归档输出 | B |
+| BOM 事故（PS 5.1 写 BOM → `JSON.parse` 失败） | 历史事故记录，无归档日志 | B |
+| 备份保留「最近 3 份」 | 实现存在（`Get-BackupFiles`），本轮未逐条取行号 | B |
+| 端口 18769/18770/18771 无监听 | 当刻环境状态，非长期断言 | C |
+| redirect 版本必须 `0.1.0-context-zip` | 本机当刻环境值（随宿主/已装件变化） | C |
+| `Get-CgProfileState` 样例 14/17/0.1.0-context-zip/True/True | 本机样例值；通用判据是「装前快照 +1」 | C |
+| 宿主进程/`p4-*` 收尾状态 | 当刻环境 | C |
