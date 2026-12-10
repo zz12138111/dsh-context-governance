@@ -120,7 +120,7 @@ test('C1 区间单一真源：engines.dsh === DEFAULT_MATRIX.host.join(" || ")�
   // 引擎串含 `||`，不得喂给 satisfiesRange（其不支持 `||`，会恒 false）。
   assert.equal(satisfiesRange('0.2.2-rc.3', manifest.engines.dsh), false);
   assert.equal(satisfiesRange('0.2.2-rc.3', DEFAULT_MATRIX.host[1]), true);
-  assert.equal(manifest.version, '1.1.0');
+  assert.equal(manifest.version, '1.1.1');
 });
 
 test('context-zip backend=unknown：只告警，不把自检判死', () => {
