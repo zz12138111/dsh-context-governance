@@ -335,3 +335,67 @@
 - 验：`node --test "test/*.test.mjs"` = 623/623（+7）；测试探针 `verify-ui-labels` 12/12（RC-BLOCKING 0）；审核 CP0 0 缺失、623/623 自跑、确认"真复用无旁路"。
 - 回滚：撤 `session-policy-route.js` 挂载 + client 回到 `saveAttempt`（单点：`src/index.js` 的 `mountSessionPolicyRoute` 与 `lib/client.js` 的 `saveSessionAt` 调用处）。
 - 状态：有效（rc.5 出包对象 `3aeeab8`；真机项待用户批装机后复验）
+
+## DEC-PLUGIN-20261128-44 [user] `v1.1.0` 用户签收 A（无条件通过）：状态切 `已验收·维护`，三锚＋回滚点锁定
+
+- 背景：1.1.0 RC 线（rc.19）2026-11-21 出包后，用户 2026-11-28 指示「把现在这个项目在 1.1.0 设计验收掉；后续维护/升级跟 DSH 本体走，但**仍走全量门**」，并定验收后状态名 `已验收·维护`（四方同一口径）。
+- 决定了什么：签收 **A 无条件通过**（`TASKS\REQ-20261128-01-1.1.0-验收单.md` §7）。验收对象三锚：被测 commit **`624db37`**（tag `v1.1.0` 对象 `341f0f7`）/ 包面锚 **`52e5fe8`**（49 文件、逐文件对树 49/49）/ Release 附件 `dsh-context-governance-1.1.0-rc.19.zip` **282,986 B**、SHA256 `A3AAD8CD…F9846`（全哈希见 `memory\ARTIFACTS.md` `ART-DSH-20261128-01`）；装机 profile `desktop` = `1.1.0`（49/49）；回滚点 `v1.0.3`（annotated 对象 `9179cf7` → commit `9d62299`，包面锚 `44d0059`）。`HEAD` 之后（如 `ebea8b0`）**不属被测树**，不得当基线。
+- 影响：①此后任何改动（含 DSH 升级兼容）仍走**全量门 开发→测试→审核**；②`engines` 适配＋1.1.1 四项＋文档口径修订**合批一个 1.1.x 包**，只出一次包、验一次；③**不得就地改装机目录**（装机树必须 ＝ tag 树，否则回滚断链）；④tag/Release/装机/重启仍须**用户单独批**；⑤push 执行方＝审核打包（开发只 commit、不自行 push；用户批 B ≠ 推送权；不得 force、`pre-push` 停用不得重开）。
+- 未闭合（随单披露，不阻断）：审计缺口 1 条（无 pin/无 cwd 会话经 UI 保存不发 `root-unresolved`）＋ **B 档无目视记录（真机 `R10` 走查未执行），由用户签收兜底，不补、不伪造**；1.1.1 四项挂账。
+- 关联：`TASKS\REQ-20261128-01-1.1.0-验收单.md`（§1/§3/§5/§7）、`REQUIREMENTS.md:1388`、`memory\ARTIFACTS.md` `ART-DSH-20261128-01..03`；状态：有效。批准人：用户（2026-11-28 口头原话「设计验收我认可了，1.1.0 版本可以设计验收」，勾 A）。
+
+## DEC-PLUGIN-20261201-45 [process] 补记更正：`-20261115-42`/`-43` 的「待批/待装机」前提已消失（不改旧条结论）
+
+- 背景：`DEC-PLUGIN-20261115-42` 状态写「待 00/需求批修复范围后实施」、`DEC-PLUGIN-20261115-43` 写「真机项待用户批装机后复验」；2026-11-28 签收后两者前提已消失，按「不改旧条结论、另立新条」办。
+- 事实更正：①`D-MGMT-021` 已定稿为「1.0.3→1.1.0 自有改动引入」，v3b 修复（`compaction/end` 后重建补合法 `turn`/`step`）已进 1.1.0 被测树（包面锚 `52e5fe8`），后续兼容只按 `DEC-PLUGIN-20261128-44` 走 1.1.x 合批，**不再挂「待批修复范围」**；②装机已于 2026-11-21 完成并实测 profile `desktop` = `1.1.0`（49/49、未重装），真机服务端批次 §4 八项在 2026-11-15 窗口执行并回填（验收单 §2），**「待用户批装机后复验」不再成立**；唯一缺口是 B 档**目视**走查 `R10` 未执行，已按 `DEC-PLUGIN-20261128-44` 由用户签收兜底。
+- 影响：`-42`/`-43` 正文与结论**原样保留**（历史留痕），阅读时以本条为当前状态；不得再按「待批修复范围」「待装机复验」推进或据此重开验收。
+- 关联：`TASKS\REQ-20261128-01-1.1.0-验收单.md` §1/§2/§6；`analysis\dsh-021-turn-cursor\rc19-覆盖对照签字-20261115.md`；状态：有效。记：审核打包（用户 2026-12-01 直令补记、只改账本两处）。
+
+## DEC-PLUGIN-20261210-01 [tech] R1 根推断：无 `projectRoot` 且无 `.git` 时，cwd realpath 即根（不再返 null）
+
+- 背景：1.1.0 的根推断只做 `.git` 上溯，空目录必返 `null` → 根永远未知，导致「工作区有无 `.git` 不影响受治」这条承诺在真机上落空（受治成立，但根/审计/项目分组全丢）。
+- 决定：新增 `inferAttachRoot()`（`src/root-state.js`），口径为「显式 `projectRoot` > `.git` 上溯 > **cwd realpath 即根**」；接入 `attachFirst`（`src/index.js`）。无 `.git` 不再等于「无法归根」。
+- 不做的：多根标记上溯（子目录各成根是已接受代价，`DEC-PLUGIN-20261128-44` 已记）。
+- 验：`d42da99`；测试 `TEST-2026-12-10-25`（R1/R2 + 回归，0 不过 0 阻断）；审核 CP0 PASS（`ART-DSH-20261210-02`）。状态：有效。
+
+## DEC-PLUGIN-20261210-02 [tech] R3 provider 不可见改为**两原因码**：`provider-scope-invisible` / `provider-not-mounted`（不加第三码）
+
+- 背景：`ctx.compaction` 不可见时旧文案把「看不见」写成「压缩不可用」，属**状态/告警口径缺陷**（R14 已定性），不是前向保护缺失。
+- 决定：判据源复用 `src/capabilities.js` 的 `LAX_PROBES=['compaction']`（`ctx.get('compaction', false)` 的 lax 值）；`present` → 不告警；`absent` + lax 为对象 → `provider-scope-invisible`；`absent` + `undefined`/`unknown`/`no-get` → `provider-not-mounted`。**只两码**，`unknown` 归 `not-mounted` 属已知边界（R6 文档注明）。禁用词 `provider-unavailable` 清零。
+- 红线：`src/compress/**` 不得出现 `compactionService`，也不得按 provider 状态分支（违反即判「判据已变」退单）；`audit` 的 `apply` 行**不加** `warning` 字段（超 R3 范围）。
+- 载体三分（需求冻结）：`apply 行`＝diagnostics 的 `governance apply …`（`warning=` 与 status 方括号内码严格等值）；`provider:` 行唯一主判据＝`/cg status` 行首，格式 `provider: <present|absent[<码>]> (early=agentPresets, guard=event)`；判定点 `compactionService` 7→**9** 处（定义×3 + warn×1 + status×3 + 日志×2），测试与审核均判「不判不过、不为好看收敛回 7」。
+- 验：`c49fc2f` + 条件项 `7df61ef`；测试 `TEST-2026-12-10-26`（两处同值/两码可分辨/禁用词 0/门 701）；审核 R3 栏已签（`ART-DSH-20261210-03`）。状态：有效。
+
+## DEC-PLUGIN-20261210-03 [tech] R5① UI 保存补发 `root-unresolved`：判定抽纯函数 + **接线单独导出**（否则删调用仍全绿）
+
+- 背景：UI 写入口只带 `sessionId` 不带 cwd，无法归根时会回落主根审计，旧实现**值照写但审计看不出为什么落主根**（1.1.0 披露的审计缺口）。
+- 决定：①`uiSaveRootAuditReason(resolved)`（`src/roots/identity.js:238`）：`managed` → `null`；无法归根（resolved/entry 为 null）→ `no-pin-or-cwd`；有 entry 未受管 → `unmanaged-root`；②`applyUiSaveRootAudit({sessionId,resolved,rootAudit})`（`:255`）承载「判定 + 落审计」，由 `src/index.js:1433` 调用。
+- 为什么单独导出：只测纯函数不够——接线被删或条件写反时纯函数用例仍全绿。故加**接线守卫**（读 `src/index.js` 代码行断言调用存在且三实参齐），删调用/漏实参即红。用例必须两条都断言：未受管 → 写 1 行；受管 → **0 行**。
+- 验：`e12152a` + 补强 `15e03bb`（门 703→**705**）；测试 `TEST-2026-12-10-27`（端到端 A/B 两条：`root-unresolved` 恰 +1 行 / 受管对照 +0 行，`reason=no-pin-or-cwd`）；审核 R5 栏已签（`ART-DSH-20261210-04`）。**本条关闭 `DEC-PLUGIN-20261128-44` 所列审计缺口 1 条**。状态：有效。
+
+## DEC-PLUGIN-20261210-04 [user] `compact.early.armed` 默认**开**（需求 2026-12-10 裁 A）：文档按代码改，**不改** `POLICY_DEFAULTS`
+
+- 背景：`REQUIREMENTS.md:1410`（1.1.1 R4 条目）原写「`armed` 默认关」，与代码 `POLICY_DEFAULTS['compact.early.armed']=true`（`src/policy.js:13-16`）及 `:418/:446`（用户 2026-10-26 拍板默认开）**自相矛盾**；我按需求单字面写的首版文档（`4701dba`）因此把默认写反。
+- 决定：**A**——以代码为准，需求更正 R4 条目文字；`2e51fa6` 按代码事实交付（默认开 + 三路关闭：配置 `compact.early.armed=false` / `/cg compact disarm` / policy `research`→`out-of-scope`；`/cg set` 显式拒改该键）。**B（改 `POLICY_DEFAULTS` 让默认变关）被否决**：属行为变更、超 R4「文档段」范围，且会把 1.1.0 起就默认开的行为静默关掉。
+- 根因（两层，都要记）：①直接原因＝把 `early-gate.js:4-5`（0.2.2 **接线期**历史注释）与 `early.js:48` 的**入参默认**当产品默认；②上游原因＝需求单与 `出包必跑清单-常驻.md:77` 同写「默认关」。**常驻规则：注释/文档里的「默认」一律回取值链（`POLICY_DEFAULTS` 或调用方实参）核，不得直接采信。**
+- 处置口径：错误笔 `4701dba` **保留不 squash**（改写历史属禁止项；两笔并存本身是「送测前独立锚点核验抓到自己错」的证据）；审核判「保留、不压」，并附约束：R6/Release 只以 `2e51fa6` 为准。防再犯守卫：文档 `默认关` 必须 0 次、`默认开` ≥2 次。
+- 验：`2e51fa6`（6 文件 +159/−20，`-- packages/` tree-ish diff 空）；审核 R4 栏已签（`ART-DSH-20261210-08`）。状态：有效。
+
+## DEC-PLUGIN-20261210-05 [tech] `root-unresolved` 不做 cycle 去重：每笔保存各留一行（**待需求点头**）
+
+- 背景：`root-unresolved` 由 UI 保存触发；同一会话在同一保存周期内多次保存会产生多行。可选的「同 session+cycle 只记一次」会丢失「保存了几次」的信息。
+- 决定：**不去重**，语义为「每笔写入 = 一条证据」。理由：这类审计的用途是排障对账，不是计数收敛；去重会让连续保存看不出来。
+- 未决：口径需需求点头（已记送测单；若需求要求去重，另立一条改判据，不顺手改）。状态：proposed（行为已按不去重实现并通过 R5 测试，等需求确认）。
+
+## DEC-PLUGIN-20261210-06 [rule] 常驻：**证据钉 tree-ish，不钉工作树**
+
+- 背景：1.1.1 期间 HEAD 被后续笔推进、工作树被并发编辑，测试/审核若按「工作树当前状态」取证，会把「单位推进」误判成「漂移」，也会出现「拿被 R5 改动弄脏的工作树打包」。
+- 决定：一切代码面证据写 `git grep -n <符号> <commit> -- <path>` / `git diff <tree-ish> <tree-ish> -- <path>` / `git archive` 导出树；工作树扫描结果只能作「无漂移」的辅助证据，不得单独作为通过依据。打包一律用 commit 树。
+- 落地：`analysis\dsh-021-turn-cursor\出包必跑清单-常驻.md:11`。状态：有效（常驻）。
+
+## DEC-PLUGIN-20261210-07 [process] 删除留痕：允许 ≤1 行**整行注释**记「删了什么/为什么」，不得行尾注释
+
+- 背景：R5②③④ 清理死码（`portaled:true` / `[data-cg-composer]` / `openSettings`）后，需求 R5 判据原文为「对应 grep 0 命中」，实现里留了 1 行整行注释记录删除理由，构成字面冲突。
+- 决定（需求 2026-12-10 裁 A）：判据本意是「死代码 0 残留」，不是「字面 0 提及」。**允许 ≤1 行整行注释**（不得行尾注释）记录「删了什么/为什么」，但不得出现在可执行路径或字符串字面。核订时先 `grep` 再按「是否整行注释」分层判定。
+- 理由：删掉注释会丢可诊断性；整行注释不进可执行路径、可按行首机械区分，两者兼得。反向守卫（`data-cg-portaled`/`data-cg-chip`/`textarea` 必须仍在）不因此放宽。
+- 关联：`REQUIREMENTS.md` R5 条；`lib/client.js:807`（保留原样，不再另起一笔）。状态：有效。
