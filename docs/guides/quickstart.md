@@ -18,7 +18,7 @@ pwsh -NoProfile -File .\packages\dsh-context-governance\install.ps1
 # 重启 DSH
 ```
 
-脚本幂等、可重跑；`-Uninstall` 卸载，`-DryRun` 只预览。**Release zip 不含脚本**：zip 用户解压后，从仓库下载 `packages/dsh-context-governance/install.ps1`，运行 `pwsh -File install.ps1 -PluginDir <解压目录>`；或按 Runbook。安装/卸载后**重启 DSH** 生效。
+脚本幂等、可重跑；`-Uninstall` 卸载，`-DryRun` 只预览。**1.1.1 起发布面包内含 `install.ps1`**（`files` 已含，出包时核 zip 与 npm tarball 白名单）；**1.1.0 及更早**的包不含脚本，需从仓库下载 `packages/dsh-context-governance/install.ps1` 后运行 `pwsh -File install.ps1 -PluginDir <解压目录>`；或按 Runbook。安装/卸载后**重启 DSH** 生效。
 PowerShell 5.1 若被 ExecutionPolicy 拦住，用 `powershell -NoProfile -ExecutionPolicy Bypass -File ...`（只影响本次进程）。若 `node_modules\dsh-context-governance` 已是真实目录（旧装法），脚本会报错退出、不删除；先按 Runbook 移除旧目录。
 
 ## 你是不是遇到过这些"崩溃瞬间"？

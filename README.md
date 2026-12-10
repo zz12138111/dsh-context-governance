@@ -41,7 +41,7 @@ pwsh -NoProfile -File .\dsh-context-governance\packages\dsh-context-governance\i
 - 指定 profile：`-ProfileDir <path>`。
 - 卸载：同一脚本加 `-Uninstall`（删依赖键、bundle 项与 junction；保留备份）。
 - 只预览：`-DryRun`。
-- **已下载 Release zip**：解压后，从仓库下载 `packages\dsh-context-governance\install.ps1`，运行 `pwsh -File install.ps1 -PluginDir <解压目录>`；或按 Runbook 手动安装。
+- **Release zip**：**1.1.1 起发布面包内含 `install.ps1`**（`files` 已含；zip 与 npm tarball 各按白名单，出包时核）；拿到 **1.1.0 及更早**的旧包时，解压后从仓库下载 `packages\dsh-context-governance\install.ps1` 再运行 `pwsh -File install.ps1 -PluginDir <解压目录>`；或按 Runbook 手动安装。
 - **不要**跑 `pnpm install` / `dsh plugin add`：会 prune 依赖或搬走 compression redirect。
 - **PowerShell 5.1**：若被 ExecutionPolicy 拦住，用 `powershell -NoProfile -ExecutionPolicy Bypass -File ...`（只影响本次进程）或改用 `pwsh` 7。
 - **旧装法是真实目录**（`node_modules\dsh-context-governance` 不是 junction）时，脚本会报错退出、**不会删除**；先按 Runbook 移除旧目录再跑。

@@ -1,8 +1,16 @@
 {
   "name": "dsh-context-governance",
-  "version": "1.1.0",
-  "private": true,
+  "version": "1.1.1",
   "license": "MIT",
+  "author": "zz12138111",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "context-governance",
+    "compaction",
+    "memory",
+    "plugin"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/zz12138111/dsh-context-governance.git",
@@ -25,7 +33,8 @@
     "src",
     "lib/client.js",
     "README.md",
-    "cordis.patch.yml"
+    "cordis.patch.yml",
+    "install.ps1"
   ],
   "dsh": {
     "bundle": {

@@ -4,7 +4,7 @@
 
 > 版本：**以 `package.json` 为唯一来源**（启动行/审计里的 version 由运行时读取）；下一行是**最近一次已发布**的快照，不随代码自动更新。
 > 当前已发布：**v1.1.0**（2026-11-15，tag `v1.1.0`；包面锚 `52e5fe8`，49 文件 / 282,986 B / SHA256 `A3AAD8CD…F9846`）。**全量测试以最新报告为准**；**新会话 header 默认开启**（`/cg header off` 或配置 `memoryHeader.enabled=false` 可关）。
-> 安装（约 30 秒）：本包目录内 `install.ps1`（仓库内 `packages/dsh-context-governance/install.ps1`；幂等；`-Uninstall` 卸载；`-PluginDir` 支持解压包）。**Release zip 不含该脚本**。zip 用户：解压后从仓库下载 `packages/dsh-context-governance/install.ps1`，运行 `pwsh -File install.ps1 -PluginDir <解压目录>`；或按 Runbook 手动安装。
+> 安装（约 30 秒）：本包目录内 `install.ps1`（仓库内 `packages/dsh-context-governance/install.ps1`；幂等；`-Uninstall` 卸载；`-PluginDir` 支持解压包）。**自 1.1.1 起该脚本纳入发布面**（`package.json` 的 `files` 已含），**1.1.0 及更早的 Release zip 不含它**；拿到不含脚本的旧包时，从仓库下载 `packages/dsh-context-governance/install.ps1` 后运行 `pwsh -File install.ps1 -PluginDir <解压目录>`；或按 Runbook 手动安装。
 > **宿主兼容边界**（1.1.0 起双区间，与 `DEFAULT_MATRIX.host` 字面一致）：`engines.dsh = ">=0.2.1-rc.2 <0.2.2-0 || >=0.2.2-rc.3 <0.3.0-0"`。0.2.1 线**实测到 0.2.1-rc.3**；0.2.2 线以 **`0.2.2-rc.3` 为下界**声明、由宿主升级窗口验证（见 `docs/1.1.0-发布说明-草稿.md`）；0.3.0+ 仍拒载。
 > **设置页 / 输入框入口（1.1.0 D2）**：输入框下方统计行新增「压 65%」chip；点开气泡后**打开即聚焦并全选**、大号当前生效值 + 来源层/生命周期/写入层三行、数字输入（`%` 单位，自动清洗全角/空格/百分号）、失焦或保存才校验、成功显示「已保存」、可「恢复默认」（值来自快照 `defaultAt`，不写死）；Esc/点外部/再点 chip 关闭并重置；深/浅色用变量+fallback。设置页保留同一套字段。
 
