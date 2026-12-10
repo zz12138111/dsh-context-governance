@@ -107,7 +107,7 @@
 
 ## 7. 已知限制
 
-1. **真机已触发过，但「闭合」未全验**：桌面真机自 0.2.2 起已有多次 `early-forced accepted=true`（`REQUIREMENTS.md:599` 记 2026-10-25 三次与 1.0 代码两次；`docs/review-0.2.4-提前压启用.md:75,110` 记 0.2.4 启用时的真实触发）；任务单口径为审计已见 17 次（最近 2026-11-30）。**未验的是闭合链**——`early-forced-reconciled`（报告迟到回填）与 `early-aborted`（宿主 busy 路径）尚无真机样本。
+1. **真机已触发，闭合链也有样本；唯一无样本的是 `early-aborted`**：取数 **2026-12-10 22:5x**、源 `memory\governance\audit.jsonl`（**工作区审计**；用户级 `root-audit-*.jsonl` 里 early 事件恒为 0，别去错文件）——`early-forced` **18**（首 `2026-10-25T19:15:58Z`、末 `2026-12-10T14:35:54Z`）、`early-forced-reconciled` **11**（首 `2026-11-15T02:25:58Z`）、`early-start-reused` **15**（另有 `early-skipped` 1476、`early-decision` 1339 可作分母参考）。**`early-aborted` 为 0，仍无样本、不得写成已验证。** 审计日志持续增长，引用上述数字须重数。
 2. **收益没有 A/B 量化**：机制上能更早释放上下文，但「到底省了多少」无实测数据；单次压缩有少量重建开销（约 3.4KB/次）。
 3. **profile `research` 恒关**：`compact.early=false`，`/cg status` 显示 `off (policy:…)`；接线层落 `early-skipped`（reason=`out-of-scope`）。
 4. **阈值落点不可用时整条通道显示关**：`compact.at` 被层拒绝回落等情况下，`early=` 显示 `off (<reason>)` 而不是 `on`（`src/policy.js:340-358`），避免「显示了 on 却永远不触发」。
