@@ -132,7 +132,7 @@
 | 设计前置：gate 层分 `turn-in-progress` / `not-idle` 两码 | `src/compress/early-gate.js:66-67` | A |
 | 执行器再判一次，合成 `not-idle` | `src/compress/early.js:72` | A |
 | 接线层恒传 `turnEnded:true, agentIdle:true`（idle 是假设） | `src/compress/early-wiring.js:338-341`、`:401-403` | A |
-| 宿主 busy → `early-aborted`（不是 `not-idle`） | `src/compress/early.js:83`（`isBusyCompactionError`）；映射 `early-wiring.js:507` | A |
+| 宿主 busy → `early-aborted`（不是 `not-idle`） | `src/compress/early.js:83`（`isBusyCompactionError`）；映射 `src/compress/early-wiring.js:507` | A |
 | agent 句柄取法：`agents.list()` 按 `session.id` 查 | `src/compress/early-wiring.js:43-53` | A |
 | 引擎取法：`agentPresets.serviceFor(agent,'compaction')` 且须有 `compactNow` | `src/compress/early-wiring.js:55-64` | A |
 | 调用形态 `compactNow(agent, signal, 'early-auto')` | `src/compress/early-wiring.js:400`；`src/compress/early.js:80` | A |

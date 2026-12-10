@@ -88,7 +88,7 @@ PowerShell 5.1 若被 ExecutionPolicy 拦住，用 `powershell -NoProfile -Execu
 
 | 本文陈述 | 支撑 | 档位 |
 |---|---|---|
-| 安装命令可照抄执行 | `packages/dsh-context-governance/install.ps1`（**注意：该脚本不在 `v1.1.0` tag 树、也不在 Release zip 内**，zip 用户须从仓库另取） | A |
+| 安装命令可照抄执行 | `packages/dsh-context-governance/install.ps1`（**1.1.0 及更早**：不在 tag 树、也不在 Release zip 内，zip 用户须从仓库另取；**1.1.1 起纳入发布面**，zip 与 npm tarball 均含，包文件数 50） | A |
 | 脚本幂等 / `-Uninstall` / `-DryRun` | `install.ps1:59-60`（参数）+ `:534`（无变化则不改写） | A |
 | 四档 profile，`research` 完全不提前压 | `src/policy.js:43-47`（`:47` = `research: Object.freeze({ 'compact.early': false })`） | A |
 | 记忆按会话隔离 | `src/memory/session-store.js:149`（按完整 `sessionId` 建目录）+ `:145`（空 id 直接抛错）；可复跑 `node --test test/c38-shared-import.test.mjs` | A |
