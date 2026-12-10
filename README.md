@@ -129,7 +129,7 @@ pwsh -NoProfile -File .\dsh-context-governance\packages\dsh-context-governance\i
 | header 条目 8 行 / 整段 800 字符 | `packages/dsh-context-governance/src/memory/header.js:22-23`（`maxLines: 8` / `maxChars: 800`）；硬截断 `:128` | A |
 | 实测约 69 tokens | 历史实测快照：`analysis/req-20261025-11/T3-评测记录.md:29`（3 条、`totalChars=276`、`tokensInjected=69`）；算式 `src/memory/header.js:156` = `Math.ceil(text.length / 4)`（随条目内容变化，非固定值） | B |
 | 会话指针库 `<DSH home>/context-governance/sessions/<sessionId>/` | `packages/dsh-context-governance/src/memory/session-store.js:149` | A |
-| 8 条 `/cg` 子命令（usage 面） | `packages/dsh-context-governance/src/commands/cg-status.js`：usage 串 `:1050-1053`（`status [last-cost]` / `roots` / `policy show` / `set` / `header` / `compact` / `profile` / `project-template`）；`memory` / `role` 为内部分支（`:971` / `:974`），不在 usage 面 | A |
+| 8 条 `/cg` 子命令（usage 面，`cg-status.js:1047-1053`） | `packages/dsh-context-governance/src/commands/cg-status.js`：usage 串 `:1050-1053` 列 8 条（`status [last-cost]` / `roots` / `policy show` / `set` / `header` / `compact` / `profile` / `project-template`；`set <key>=<value>` 与 `set reset` 同属 `set`）；分支行号 `profile:875`、`header:911`、`compact:942`、`set:980`、`policy show:993`、`roots:1029`、`project-template:977`、默认 `status:1056`；`last-cost` 为 `status` 子形（`:1035`）；`memory:971` / `role:974` 为内部/隐藏分支，**不在 usage 8 条内** | A |
 | 安装脚本三步（备份 / deps+bundles / junction） | `packages/dsh-context-governance/install.ps1:585`（变化才备份）、`:459`+`:596`（`file:` 依赖）、`:601-618`（bundles）、`:578`（junction） | A |
 | 备份名 `.bak-<时间戳>` | `install.ps1:283-284` | A |
 | 旧装法是真实目录时只报错不删 | `install.ps1:494`（规划期冲突）+ `:300`（删除期兜底） | A |
