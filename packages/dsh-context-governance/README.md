@@ -2,7 +2,7 @@
 
 上下文治理插件（DSH / DeepSeek Harness）。M1 目标：**压缩前后不断线**——**会话指针**（`MEM-<session>-…` → 文件路径:行号）存用户级，正文留在人工文件，压缩后只回注 ID/状态/指针，详情按需取。
 
-> 版本：**以 `package.json` 为唯一来源**（本文与代码都不重复版本号；启动行/审计里的 version 由运行时读取）。
+> 版本：**以 `package.json` 为唯一来源**（启动行/审计里的 version 由运行时读取）；下一行是**最近一次已发布**的快照，不随代码自动更新。
 > 当前已发布：**v1.1.0**（2026-11-15，tag `v1.1.0`；包面锚 `52e5fe8`，49 文件 / 282,986 B / SHA256 `A3AAD8CD…F9846`）。**全量测试以最新报告为准**；**新会话 header 默认开启**（`/cg header off` 或配置 `memoryHeader.enabled=false` 可关）。
 > 安装（约 30 秒）：本包目录内 `install.ps1`（仓库内 `packages/dsh-context-governance/install.ps1`；幂等；`-Uninstall` 卸载；`-PluginDir` 支持解压包）。**Release zip 不含该脚本**。zip 用户：解压后从仓库下载 `packages/dsh-context-governance/install.ps1`，运行 `pwsh -File install.ps1 -PluginDir <解压目录>`；或按 Runbook 手动安装。
 > **宿主兼容边界**（1.1.0 起双区间，与 `DEFAULT_MATRIX.host` 字面一致）：`engines.dsh = ">=0.2.1-rc.2 <0.2.2-0 || >=0.2.2-rc.3 <0.3.0-0"`。0.2.1 线**实测到 0.2.1-rc.3**；0.2.2 线以 **`0.2.2-rc.3` 为下界**声明、由宿主升级窗口验证（见 `docs/1.1.0-发布说明-草稿.md`）；0.3.0+ 仍拒载。
@@ -12,9 +12,9 @@
 
 有 **session id** 的会话都会纳入治理（压缩策略、保护/回注、审计与成本）；**工作区是否有 `.git` 不影响是否受治**（C36 已实现）。每个会话的压缩比独立保存、重启后各自保留；工作区只决定审计/分组与项目默认值，记忆按会话隔离（**`mem_*` 默认读写会话指针库**；`DSH_CG_SESSION_MEMORY=0` 可回退 legacy，供过渡/回滚）。
 
-工作目录不可读/不可写/离线时**仍然受治理**：压缩与审计照常，记忆不落项目并留 `root-unresolved` 审计，压缩比仍保存、重启保留。显式关闭（`out-of-scope`）不干预但留审计；observe-only 只观察不干预、仍记账。
+工作目录不可读/不可写/离线时**仍然受治理**：压缩与审计照常，记忆不落项目并留 `root-unresolved` 审计，压缩比仍保存、重启保留。显式关闭（`policy.early=false`，如 `research` 档）不干预但留审计——落在 `early-skipped` 事件、`reason=out-of-scope`（`out-of-scope` 是 reason 取值，不是独立事件名）；observe-only 只观察不干预、仍记账。
 
-当前已知限制见发布说明（GitHub Releases `v1.1.0` §4）：`rollback-point` 的 b 类损失与指针回补、无 pin 会话的 `root-unresolved` 缺口、显式配置根内多根隔离不完整等。完整说明：`https://github.com/zz12138111/dsh-context-governance/blob/main/docs/适用范围与已知限制.md`。
+当前已知限制见发布说明（GitHub Releases §4）：`rollback-point` 的 b 类损失与指针回补、显式配置根内多根隔离不完整等；完整清单以当版 Release 说明与 `docs/适用范围与已知限制.md` 为准。
 
 ## 新用户先读（5 分钟上手）
 
@@ -25,11 +25,11 @@
 **它会做什么（装完即生效）**
 
 1. **压缩前先写备忘**：动手前把【目标、待办、最近决定、关键约束】存进**会话级记忆**；压缩后只回注核心索引，不生成第二份啰嗦摘要。
-2. **新会话自动带前情提要**：最多 **8 行**摘要（实测约 **69 tokens**），只带动态状态；与规则文件（AGENTS.md）冲突时**以规则文件为准**。
+2. **新会话自动带前情提要**：摘要**条目预算 8 行、整段 ≤800 字符**（历史实测约 69 tokens），只带动态状态；与规则文件（AGENTS.md）冲突时**以规则文件为准**。
 3. **提前压但不抢戏**：默认 **60%** 找安全时机清理旧账，清理完收手，不干扰宿主原生压缩。
 4. **一个会话一个档**：长跑 `batch`、写码 `coding`、评审 `review`、研究 `research`（完全不提前压）；会话内可临时微调，重启回默认。
 5. **多工作区全覆盖**：**有 session id 即纳入治理**，`.git` 不再是闸门（C36）；root 只作审计/压缩分组，**记忆按会话隔离**（C38），不用挨个登记。
-6. **老决策自动让位**：旧决定标 `[Old]` 排到末尾、不占主预算；真正的去重清理在 **1.1**。
+6. **老决策自动让位**：旧决定标 `[Old]` 排到末尾、不占主预算；**去重已在 1.0.3 实现**（同标题合并 + 短键前缀近似），**对存量重复的批量清理**尚未交付（代码中无 purge/GC 入口）。
 7. **压缩留痕**：每次压前/压后 token、后端类型都有记录；**跨会话汇总账单尚未交付（后续版本）**。
 
 **怎么用**
@@ -78,7 +78,7 @@
 - `protection/<cycle>.json`、`topics/*.md`、`MEMORY.md` 里**可能有**：最新用户消息的首行摘要（≤200 字）、规则文件路径、批次路径/数字、回滚点路径、工具 callId。
 - 这些内容**不是**“完整正文”，但也**不是**“只知道 ID”：容易泄露的短句/路径会以标题形式长期留在会话记忆里（`MEMORY.md` 可被人读/提交）。
 - 关闭方式：`captureTitle: false`（只存通用标签 + `source=session:<id>#<seq>` 指针，细节靠 `mem_query` 回原文）。
-- 审计 `audit.jsonl` 永不写标题/正文，只写元数据；凭据形态（8 类）在写入记忆前会被拒。
+- 审计 `audit.jsonl` 永不写标题/正文，只写元数据；凭据形态（**8 条正则 / 6 个厂商族**，见 `src/memory/contract.js:61-70`）在写入记忆前会被拒。
 
 ## 目录
 
@@ -121,7 +121,7 @@ packages/dsh-context-governance/
 - **压缩后 surface 重建**：**只重建 `latestUser`**（`source.form='surface-rebuild'`）；rules 不重建，指令/目录由宿主下个 pre-step 自愈。
 - **回注**：`compaction/end` 后首个 microtask 注入一次 `ID+状态+（未覆盖时）标题`；详情永不回注；同 cycle 去重。
 - 失败：写失败 → audit + `degraded-protection`；注失败 → audit + `observe-only`；均不抛宿主。
-- 发现（真实 16 次压缩）：宿主**手动压缩不保护**最新用户消息/批次/回滚点；T4 采用“记忆指针 + 显式告警 + 回注标题”补偿（S4=B 已拍板）。
+- 发现（**真实 16 次压缩**；原始数据 `analysis/e1e2/data/compaction-inventory.json`，47 个会话逐会话 `compactions` 求和 = 16）：宿主**手动压缩不保护**最新用户消息/批次/回滚点；T4 采用"记忆指针 + 显式告警 + 回注标题"补偿（S4=B 已拍板）。
 
 ## 状态与审计（T5）
 
@@ -148,7 +148,7 @@ packages/dsh-context-governance/
   - **禁** `compact.lowThresholdAck` / `compact.estimateSafety`（`project-denied`），`compact.at` 下限 **0.45**（`below-min`），上限 `native`；
   - 任一键被拒 → **整层拒绝**（不逐键降级）→ 退回下一层；`source=project` + 键 + 原因进 `policy-invalid` 审计，并在 `/cg status` 的 `policy-invalid:` 行可见；
   - **只在 `apply` 读一次**：改文件后需重启插件才生效。
-- **窗口来源与校验（0.2.1 / 1.0 #4）**：`current` = `#lastSession` 的 `request/context.contextWindow`，`conservative = min(已观察窗口)`；`native` 每次用同一个 `W` 现算（`nativeFromWindow`），无观察回退配置并标 `config-fallback`；`request/context` 不带 `contextWindow` → **删除旧值置 unknown（不沿用）**；校验按 conservative，`at ≥ native−0.02`（含边界）→ 拒绝该层 + `policy-invalid(above-effective-window)`。**退化口径 A**（`W ≤ O+65536`）：`native=unknown (degenerate)`，禁造常数 0.6785，设置 `at` 的层一律拒绝（`native-uncomputable`），继承值标 `unverified-degenerate`，`W` 恢复后自动恢复。运行时窗口收缩使生效层落入 `(native−0.02, native]` → 该层自动失效（`policy-invalid(window-shrunk)`），`/cg status` 的 `early=` 不得显示 on；回落层也不可用时记 `fallback-over-native`。**本版不触发任何压缩**（`src/` 无 `compactNow`/`compactRegion` 调用）。
+- **窗口来源与校验（0.2.1 / 1.0 #4）**：`current` = `#lastSession` 的 `request/context.contextWindow`，`conservative = min(已观察窗口)`；`native` 每次用同一个 `W` 现算（`nativeFromWindow`），无观察回退配置并标 `config-fallback`；`request/context` 不带 `contextWindow` → **删除旧值置 unknown（不沿用）**；校验按 conservative，`at ≥ native−0.02`（含边界）→ 拒绝该层 + `policy-invalid(above-effective-window)`。**退化口径 A**（`W ≤ O+65536`）：`native=unknown (degenerate)`，禁造常数 0.6785，设置 `at` 的层一律拒绝（`native-uncomputable`），继承值标 `unverified-degenerate`，`W` 恢复后自动恢复。运行时窗口收缩使生效层落入 `(native−0.02, native]` → 该层自动失效（`policy-invalid(window-shrunk)`），`/cg status` 的 `early=` 不得显示 on；回落层也不可用时记 `fallback-over-native`。**该版（0.2.1）不触发任何压缩**；**0.2.4 起** early 通道会在 `turn/end` 后调用 `compactNow`（`src/compress/early.js:80`，默认开、可按配置或会话命令关闭，口径见 `docs/提前压-early-能力说明.md`）——本节其余描述仍属 0.2.1 策略层。
 - 压力四段（只展示，不据此压缩）：`measured`（最近 `assistant/message.usage` 的 input+cacheRead+cacheWrite 占窗口）、`estimated`（`tokenMeter` 估算）、`adjusted = estimated × estimateSafety`、`effective = max(measured, adjusted)`；`ratio = measured/estimated` 用来判断估算是否偏低；行内带 `window=1M (session 58a2e845)`（分母 + 会话可见）。任一来源缺失写 `-`，不伪造。
 - `/cg set <key>=<value>` / `/cg set reset`：写会话层（最高优先级）。只允许 `compact.at`/`compact.early`/`compact.cooldownMin`/`compact.minDeltaTokens`/`cost.remainingTurns`；`estimateSafety`/`lowThresholdAck` 明确拒绝（只能改配置文件）。覆盖是**进程内**的，重启即失效。
 - `/cg profile [status|reset|<batch|coding|review|research>]`：给**当前会话**打 profile 标签（只影响本会话；进程内，重启回配置/默认）。`/cg set profile=...` 会被当作未知键拒绝——profile 的唯一入口是本命令。
@@ -230,12 +230,12 @@ cd packages/dsh-context-governance
 node --test "test/*.test.mjs"
 ```
 
-运行 `node --test "test/*.test.mjs"`；1.0 全量 **486/486**（连续 3 次，P3 fix 前）；P3 fix 后 **488/488（1 次）**。覆盖字段/状态/并发/外部修改/锁/损坏/敏感信息/工具/宿主 schema 子集/适配器/保护/运行时/项目归属/隐私开关/固化/回注/审计/轮转/只读/能力探测/S1–S6/真实自动+手动序列回放/版本单一来源，以及多根 registry/store pool/RootGuardPool、v1→v2 迁移、configRoot 合并、只读披露。
+运行 `node --test "test/*.test.mjs"`。**测试数以现跑输出为准**：当前全量 **705/705、fail 0**。历史快照「1.0 全量 486/486 ×3、P3 fix 后 488/488」**无归档日志可复核**（`test-run-*.log` / `p3-fix-full-final.log` 均不在库内、磁盘亦无），只作版本沿革记录、已过时。覆盖字段/状态/并发/外部修改/锁/损坏/敏感信息/工具/宿主 schema 子集/适配器/保护/运行时/项目归属/隐私开关/固化/回注/审计/轮转/只读/能力探测/S1–S6/真实自动+手动序列回放/版本单一来源，以及多根 registry/store pool/RootGuardPool、v1→v2 迁移、configRoot 合并、只读披露。
 
 ## 1.0 P4 观察项（发布口径）
 
 - **orphaned journal**：只归档、不删除，**无 TTL/GC**；P4 隔离演练未在真机创建样本，引用 B2d 单测；不得写成“自动清理”。
-- **EBUSY**：三次全量 486/486 + teardown 已做；正式三连前有两次瞬时失败，未改测试；不宣称零抖动。
+- **EBUSY**：历史三次全量 486/486 + teardown 已做（**该组数字无归档日志，见上条「自测」**）；正式三连前有两次瞬时失败，未改测试；不宣称零抖动。
 - **只读根**：真实 `/compact` 后精确 `protection=unavailable` + root audit `b1-host-native-unprotected`；不得写成 `protection=ok`。
 - **兼容回滚**：v0.2.1 只验证单根启动/v1 可读，不是完整/多根回滚。
 - 详细证据：`../../docs/发布演练-安装卸载回滚.md`；`analysis/req-20261025-12/P4-drill-20261026-200123/`。
@@ -247,6 +247,49 @@ node --test "test/*.test.mjs"
 - 原子写（临时文件 + rename），覆盖前留一代 `.bak`。
 - 不写凭据；命中常见凭据形态直接拒绝。
 - 不替换压缩 provider；不自动切换后端；降级只改变治理层自身行为并显式报告。
+
+## 证据索引
+
+> **A** = 可复跑命令+输出行 / 可打开的 `文件:行`；**B** = 历史留痕、估算或负命题，**非可复跑承诺**；**C** = 环境前置，**未验证/需真机**。**档位列只写单字母**。
+> 覆盖范围：本文中**可外部核验的硬陈述**（数字、默认值、路径、行为判据）；纯设计意图/示例不单列。行号基准 **HEAD `7531955`**。⚠️ 本包 `install.ps1` **不在 `v1.1.0` tag 树内**（`0640cd8` 才加入），按 tag 检出时该文件不存在。
+
+| 本文陈述 | 支撑 | 档位 |
+|---|---|---|
+| 版本以 `package.json` 为唯一来源 | `packages/dsh-context-governance/package.json:3`（`"version"`） | A |
+| 已发布 `v1.1.0` / 包面锚 `52e5fe8` / 49 文件 / 282,986 B / SHA256 | `git cat-file -p v1.1.0` → 对象 `341f0f7` → commit `624db37`；`(tar -tf dist\dsh-context-governance-1.1.0-rc.19.zip \| Measure-Object).Count` → `49`；`(Get-Item …).Length` → `282986`；`(Get-FileHash … -Algorithm SHA256).Hash` → `A3AAD8CD…C02F9846` | A |
+| `install.ps1` 三步（备份 / `file:` 依赖 + bundles / junction） | `install.ps1:585`、`:459`+`:596`、`:601-618`、`:578` | A |
+| Release zip **不含** `install.ps1` | `package.json:24-29`（`files` 无该脚本）；zip 内条目 49 项中亦无 | A |
+| `engines.dsh` 双区间、0.3.0+ 拒载 | `package.json:43` | A |
+| 摘要条目 8 行 / 整段 800 字符 | `src/memory/header.js:22-23`；整段硬截断 `:128` | A |
+| 历史实测约 69 tokens | `analysis/req-20261025-11/T3-评测记录.md:29`（3 条 / 276 字符）；算式 `src/memory/header.js:156` | B |
+| 默认 60% 提前压 | `src/policy.js:14` = `'compact.at': 0.60,` | A |
+| `armed` 默认开；`research` 档关 early | `src/policy.js:16`、`:47`（`PROFILE_PRESETS.research`） | A |
+| 四档 profile | `src/policy.js:43-47` | A |
+| `.git` 不再是闸门（有 session id 即受治） | `src/roots/identity.js:220-223`（`inferAttachRoot`：`.git` 根 → cwd 归一） | A |
+| 去重已在 1.0.3 实现（同标题合并） | `src/memory/store.js:1010-1011`（`#findRecentByTitle` 命中即返回既有条目） | A |
+| 短键 ≥8 字符前缀近似 | `src/memory/contract.js:172`、`:185-186` | A |
+| 对存量重复的批量清理未交付 | 全仓无 purge/GC 入口（负命题，`git grep -i 'purge\|gc'` 无写入路径） | B |
+| 跨会话汇总账单未交付 | 仅单会话 `lastCost`（`src/compress/runtime.js:204`/`:1872`，展示 `src/commands/cg-status.js:60-68`）；无聚合模块 | B |
+| `mem_write` 5 个 op | `src/tools/mem-tools.js:49` | A |
+| `mem_query` 带 ids ≤20 | `src/tools/mem-tools.js:438-440` | A |
+| 凭据 8 条正则 / 6 厂商族，写入前拒 | `src/memory/contract.js:61-70` + `:73` | A |
+| 审计只写元数据、不写正文/标题 | 字段白名单 `src/audit.js`（`AUDIT_FIELD_WHITELIST`）；脱敏 `src/audit.js:332-337` | A |
+| 敏感串替换为 `[redacted:kind]` | `src/audit.js:332-337`（`redactText`） | A |
+| 真实 16 次压缩 | 数据侧：`analysis/e1e2/data/compaction-inventory.json`（47 个会话逐会话 `compactions` 求和 = 16）；**代码内无该计数**（此条 A 档指数据侧可复跑，代码侧无对应实现） | A |
+| `auditVersion=cost-v1.4`（现行） | `src/compress/runtime.js:1870` | A |
+| `cost-v1.1`/`cost-v1.2` 历史版本 | 现树仅存 `cost-v1.4`，v1.1/v1.2 只在 `docs/T8-回注自愈与成本归属.md:52` 有记录 | B |
+| `native = floor(min(W×0.8, W−O−65536))/W` | `src/policy.js:86`；常量 `:54-55` | A |
+| `at<0.30` 需 `lowThresholdAck`；项目层下限 0.45 | `src/policy.js:298`、`:303`；`:73`（`PROJECT_AT_MIN`） | A |
+| 项目文件 `.cg-policy.json` >64KB 不读 | `src/policy.js:75`（`POLICY_FILE_MAX_BYTES`）+ `src/index.js:387-388`（判据与 `too-large`） | A |
+| 配置默认值（`windowTokens` 1,000,000 / `reservedTokens` 256,000 / `oldAgeDays` 14 / `oldLimit` 30 / 读盘上限 64,000 字符 / `proposedTtlDays` 7 / `dedupWindowDays` 7 等） | `src/index.js:86-139`（`DEFAULT_CONFIG`）；审计上限 `src/audit.js:21` | A |
+| 样例输出为「示意/裁剪，非实跑」 | 文件在库内、非包内：`analysis/req-20261025-09/samples-0.2.1.txt`（`git ls-files` 命中；包内 `git ls-tree \| grep sample` 为空） | A |
+| 命令面 8 条；`/cg compact now`、`/cg cost` 未实现 | `src/commands/cg-status.js:875/942/980/993/1029/1035`；`now`/`cost` 走 usage 分支 `:1047` | A |
+| 测试 705/705 | `node --test "test/*.test.mjs"` → `pass 705 / fail 0` | A |
+| 历史「486/486 ×3」「488/488」 | **无归档日志**（`test-run-*.log`、`p3-fix-full-final.log` 在 `git ls-files` 与磁盘均不存在），不可复核，仅作沿革 | B |
+| orphaned journal 只归档、无 TTL/GC | 无 GC 实现（负命题） | B |
+| EBUSY 不宣称零抖动 | 无取数行 | C |
+| 只读根 `protection=unavailable` + `b1-host-native-unprotected` | 无取数行（P4 演练报告在库，数字无逐条归档） | C |
+| 多根 registry/store pool、v1→v2 迁移 | 实现存在（`src/roots/registry.js`、`src/root-state.js`），本轮未逐条取行号 | B |
 
 
 
