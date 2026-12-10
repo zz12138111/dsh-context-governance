@@ -75,8 +75,15 @@ test('#8 npm pack 清单：test/ 不打包、全部文件 0 本机路径/用户�
 test('#8 包内 0 绝对路径；projectRoot/logFile/project 默认空、memoryRoot 相对', async () => {
   const patch = await fs.readFile(path.join(PACKAGE_ROOT, 'cordis.patch.yml'), 'utf8');
   const readme = await fs.readFile(path.join(PACKAGE_ROOT, 'README.md'), 'utf8');
+  // 1.1.1：原正则为 /[A-Za-z]:[\\/]/，会把 `https://` 里的 `s:/` 误判成盘符路径
+  // （README 的 GitHub 链接因此稳定误报）。收紧为「盘符前不得是字母」：
+  // 既排除 `https://`，又仍能抓住 ` C:\x`、`"C:/x"`、`(D:\x)` 这类真路径。
+  const DRIVE_PATH = /(?<![A-Za-z])[A-Za-z]:[\\/]/;
+  assert.match('C:\\work\\demo', DRIVE_PATH, '自检：真盘符路径必须被抓到');
+  assert.match(' see D:/work ', DRIVE_PATH, '自检：正斜杠盘符也要抓到');
+  assert.doesNotMatch('https://github.com/x/y', DRIVE_PATH, '自检：URL 不得误判');
   for (const [name, text] of [['cordis.patch.yml', patch], ['README.md', readme]]) {
-    assert.doesNotMatch(text, /[A-Za-z]:[\\/]/, `${name} 不得含盘符绝对路径`);
+    assert.doesNotMatch(text, DRIVE_PATH, `${name} 不得含盘符绝对路径`);
     assert.doesNotMatch(text, /DS-PROJECT/i, `${name} 不得含本机工作区路径`);
     assert.doesNotMatch(text, /Users[\\/]/, `${name} 不得含用户目录`);
   }

@@ -200,3 +200,25 @@ export function inferCwdRoot(cwd, options = {}) {
   if (exclude !== null && isWithin(exclude, root)) return null;
   return root;
 }
+
+/**
+ * 1.1.1 R1：attach 阶段的根推断口径 = **`.git` 优先，无 `.git` 时 cwd realpath 即根**。
+ *
+ * 为什么需要它：1.1.0 的首次挂载只调 `inferRootFromCwd`（纯 `.git` 上溯），
+ * 全新空目录（无 `.git`）会返回 null → 根永远未知，`docs/适用范围与已知限制.md`
+ * 承诺的「无 `.git` 不影响受治」未兑现。本函数补上 C36 ① 的回退分支。
+ *
+ * 语义保证：
+ * - 有 `.git` 祖先 → 与旧行为完全一致（回落到该仓根，不会退化成 cwd）；
+ * - 无 `.git` → 用 cwd realpath 归一（与 `inferCwdRoot` 同口径，含 home 排除）；
+ * - cwd 为空/不存在/不可读/落在 exclude 内 → null（调用方继续 `no-project-root`）。
+ *
+ * @param {string} cwd
+ * @param {{exclude?: string|null}} [options]
+ * @returns {string|null}
+ */
+export function inferAttachRoot(cwd, options = {}) {
+  const gitRoot = inferRootFromCwd(cwd, options);
+  if (gitRoot !== null) return gitRoot;
+  return inferCwdRoot(cwd, options);
+}

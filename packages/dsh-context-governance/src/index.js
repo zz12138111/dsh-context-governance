@@ -14,7 +14,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
 import { registerStatusCommand } from './commands/cg-status.js';
-import { identityDiagnostic, inferRootFromCwd, loadStateV2, resolvePersistenceIdentity, samePath, sessionCwd } from './root-state.js';
+import { identityDiagnostic, inferAttachRoot, loadStateV2, resolvePersistenceIdentity, samePath, sessionCwd } from './root-state.js';
 import { MEMORY_ROOT_REL, memoryRootFor, resolveDiagnosticsPath, userLevelDir } from './roots/paths.js';
 import { RootRegistry } from './roots/registry.js';
 import { RootStorePool } from './roots/store-pool.js';
@@ -2023,8 +2023,10 @@ let policyState = buildPolicyState(mergePluginPolicy(config), {
   const attachFirst = (session) => {
     if (stopped || attaching || rootInfo.root !== null) return;
     const cwd = sessionCwd(session);
-    // 结果 realpath + 盘符归一；不允许把 DSH 自己的 home 当项目根（§11.1-2）。
-    const inferred = inferRootFromCwd(cwd, { exclude: identity.home ?? identity.dir });
+    // 1.1.1 R1：`.git` 优先、无 `.git` 时 cwd realpath 即根（结果 realpath + 盘符归一；
+    // 不允许把 DSH 自己的 home 当项目根（§11.1-2））。1.1.0 此处只做纯 `.git` 上溯，
+    // 全新空目录会推断失败 → 根永远未知。
+    const inferred = inferAttachRoot(cwd, { exclude: identity.home ?? identity.dir });
     if (inferred === null) {
       // 同一 cwd 只报一次，避免每个事件刷日志；根保持未知。
       if (!noRootSeen.has(cwd)) {

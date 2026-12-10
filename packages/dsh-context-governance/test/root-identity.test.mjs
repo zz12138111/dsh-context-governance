@@ -8,6 +8,8 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
+  inferAttachRoot,
+  inferCwdRoot,
   inferRootFromCwd,
   normalizeRootPath,
   platformFold,
@@ -84,4 +86,28 @@ test('P1/T16 UNC/长路径前缀归一 + 盘符根展示名', () => {
   assert.equal(normalizeRootPath(''), null);
   assert.equal(normalizeRootPath(null), null);
   assert.equal(normalizeRootPath('relative/path'), path.resolve('relative/path'));
+});
+
+// 1.1.1 R1：attach 阶段口径 = `.git` 优先，无 `.git` 时 cwd realpath 即根。
+test('1.1.1/R1 inferAttachRoot：无 .git 的空目录 → 该目录即根（1.1.0 未兑现项）', async () => {
+  const base = await tempDir('cg-attach-');
+  const plain = path.join(base, 'plain', 'work');
+  fs.mkdirSync(plain, { recursive: true });
+  assert.equal(inferRootFromCwd(plain), null, '前置：纯 .git 上溯必须返回 null');
+  assert.equal(inferCwdRoot(plain), normalizeRootPath(plain), '前置：cwd realpath 分支可用');
+  assert.equal(inferAttachRoot(plain), normalizeRootPath(plain), 'R1：无 .git 时 cwd 即根');
+  // 不可用 cwd 仍为 null（不猜根）
+  assert.equal(inferAttachRoot(path.join(base, 'missing')), null);
+  assert.equal(inferAttachRoot(''), null);
+  // home 排除仍然生效
+  assert.equal(inferAttachRoot(plain, { exclude: path.join(base, 'plain') }), null);
+});
+
+test('1.1.1/R1 inferAttachRoot：有 .git 时优先仓根，不退化成子目录', async () => {
+  const base = await tempDir('cg-attach-git-');
+  const repo = makeRoot(base, 'repo');
+  const deep = path.join(repo, 'src', 'deep');
+  fs.mkdirSync(deep, { recursive: true });
+  assert.equal(inferAttachRoot(deep), normalizeRootPath(repo), '.git 优先于 cwd 回退');
+  assert.equal(inferRootFromCwd(deep), normalizeRootPath(repo), '与旧口径一致（无回归）');
 });

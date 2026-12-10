@@ -16,7 +16,9 @@ import { apply } from '../src/index.js';
 import { createStatusCommand } from '../src/commands/cg-status.js';
 import {
   identityDiagnostic,
+  inferAttachRoot,
   inferRootFromCwd,
+  makeV2Entry,
   normalizeRootPath,
   persistInferredRoot,
   readRootState,
@@ -623,16 +625,12 @@ test('2a apply：config 移除后回落到持久化根 → changed-from 可见�
   }
 });
 
-test('2a apply：两段采样——先非 git 会话（no-project-root，不写盘）后本区会话（inferred-fresh）', async () => {
-  const dir = await tempDir('cg-2a-twophase-');
+test('1.1.1/R1 apply：无 .git 的全新空目录首推成功（state 生成、root=cwd、inferred-fresh）', async () => {
+  const dir = await tempDir('cg-111-r1-');
   const home = path.join(dir, 'home');
   const profile = { name: 'prof', dir: path.join(dir, 'profile'), home };
-  const repo = path.join(dir, 'repo');
-  const deep = path.join(repo, 'src');
-  const nogit = path.join(dir, 'nogit');
-  await fs.mkdir(path.join(repo, '.git'), { recursive: true });
-  await fs.mkdir(deep, { recursive: true });
-  await fs.mkdir(nogit, { recursive: true });
+  const plain = path.join(dir, 'plain-work');
+  await fs.mkdir(plain, { recursive: true });
   const diagFile = path.join(home, 'context-governance', 'logs', 'diag.log');
   const commands = [];
   const handlers = [];
@@ -640,32 +638,73 @@ test('2a apply：两段采样——先非 git 会话（no-project-root，不写�
   const logs = { info: [], warn: [], error: [] };
   const stateFile = path.join(home, 'context-governance', 'root-state-prof.json');
   try {
-    assert.equal(inferRootFromCwd(nogit), null, '前置：nogit 目录不得落在任何 git 仓内');
+    assert.equal(inferRootFromCwd(plain), null, '前置：该目录无 .git（纯上溯返回 null）');
+    assert.equal(inferAttachRoot(plain), normalizeRootPath(plain), '前置：R1 口径给出 cwd 即根');
     await apply(
       makeApplyContext({ profile, commands, handlers, cleanups, logs }),
       { diagnostics: { logFile: diagFile }, compression: { enabled: false }, project: 'test-project' },
     );
-    // 第一段：非 git 会话（模拟 00 的 G:\DS-HARNESS）→ no-project-root，根未知、不写盘。
-    fireSessionEvent(handlers, { id: 'sess-nogit', header: { cwd: nogit } });
-    const failedSeen = await until(() => logs.warn.some((line) => line.includes('no-project-root')));
-    assert.equal(failedSeen, true, `应留 no-project-root 警告，实际 warn=${JSON.stringify(logs.warn)}`);
-    await assert.rejects(fs.access(stateFile), '第一段失败不得写状态文件');
-    assert.equal(commands.length, 1, '第一段失败不得挂载 runtime');
-    assert.match(await fs.readFile(diagFile, 'utf8'), /persistence: no-project-root/);
-
-    // 第二段：本区 git 会话 → 推断成功 + 落盘 + 完整 runtime。
-    fireSessionEvent(handlers, { id: 'sess-repo', header: { cwd: deep } });
+    fireSessionEvent(handlers, { id: 'sess-plain', header: { cwd: plain } });
     const attached = await until(() => commands.length >= 2 && fs.access(stateFile).then(() => true, () => false));
-    assert.equal(attached, true, '第二段应推断成功并落盘');
+    assert.equal(attached, true, `无 .git 目录应首推成功；warn=${JSON.stringify(logs.warn)}`);
     const state = JSON.parse(await fs.readFile(stateFile, 'utf8'));
     assert.equal(state.version, 2);
-    assert.equal(state.primaryRoot, normalizeRootPath(repo));
-    assert.equal(state.roots[state.primaryRootId].inferredFromCwd, path.resolve(deep));
+    assert.equal(state.primaryRoot, normalizeRootPath(plain), 'root 必须等于该目录');
+    assert.equal(state.roots[state.primaryRootId].inferredFromCwd, path.resolve(plain));
     const status = await commands.at(-1).handler({ rawInput: 'status' });
     assert.match(status.text, /^project-root: .*\(source=inferred, inferred-fresh\)$/m);
-    const diag = await fs.readFile(diagFile, 'utf8');
-    assert.match(diag, /persistence: no-project-root/);
-    assert.match(diag, /persistence-identity: source=profileContext name=prof/);
+    assert.equal(
+      logs.warn.some((line) => line.includes('no-project-root')), false,
+      'R1 生效后，无 .git 不得再报 no-project-root',
+    );
+  } finally {
+    await closeContext(cleanups);
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('1.1.1/R2 apply：老 root-state 读回优先——不挂首推 watcher、根不变、不覆盖', async () => {
+  const dir = await tempDir('cg-111-r2-');
+  const home = path.join(dir, 'home');
+  const profile = { name: 'prof', dir: path.join(dir, 'profile'), home };
+  const oldRoot = path.join(dir, 'old-root');
+  const newCwd = path.join(dir, 'new-work');
+  await fs.mkdir(oldRoot, { recursive: true });
+  await fs.mkdir(newCwd, { recursive: true });
+  const commands = [];
+  const handlers = [];
+  const cleanups = [];
+  const logs = { info: [], warn: [], error: [] };
+  const stateFile = path.join(home, 'context-governance', 'root-state-prof.json');
+  try {
+    await fs.mkdir(path.dirname(stateFile), { recursive: true });
+    const entry = makeV2Entry({ root: oldRoot, origin: 'inferred', inferredFromCwd: oldRoot });
+    assert.ok(entry !== null, '前置：v2 条目可构造');
+    await fs.writeFile(stateFile, JSON.stringify({
+      version: 2,
+      profile: 'prof',
+      roots: { [entry.rootId]: entry },
+      primaryRootId: entry.rootId,
+      primaryRoot: entry.root,
+      configRoot: null,
+    }, null, 2), 'utf8');
+
+    await apply(
+      makeApplyContext({ profile, commands, handlers, cleanups, logs }),
+      { compression: { enabled: false }, project: 'test-project' },
+    );
+    const status = await commands[0].handler({ rawInput: 'status' });
+    assert.match(status.text, new RegExp(`^project-root: ${normalizeRootPath(oldRoot).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\(source=persisted\\)$`, 'm'));
+    assert.equal(
+      handlers.filter((handler) => handler.cb.name === 'firstInferenceRootWatcher').length, 0,
+      'R2：已有持久化根时不得再挂首次推断 watcher',
+    );
+    // 另一个无 .git 目录的会话事件不得改写已持久化主根。
+    fireSessionEvent(handlers, { id: 'sess-new', header: { cwd: newCwd } });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const after = JSON.parse(await fs.readFile(stateFile, 'utf8'));
+    assert.equal(after.primaryRoot, normalizeRootPath(oldRoot), '首推不得覆盖已持久化根');
+    assert.equal(after.roots[after.primaryRootId].inferredFromCwd, path.resolve(oldRoot), 'inferredFromCwd 也不得被改写');
   } finally {
     await closeContext(cleanups);
     await fs.rm(dir, { recursive: true, force: true });
