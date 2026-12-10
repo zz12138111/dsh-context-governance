@@ -102,11 +102,11 @@ PowerShell 5.1 若被 ExecutionPolicy 拦住，用 `powershell -NoProfile -Execu
 ## 证据索引
 
 > **A** = 可复跑命令+输出行 / 可打开的 `文件:行`；**B** = 估算或历史快照，**非承诺**；**C** = 环境前置，**未验证/需真机**。**档位列只写单字母**（补充说明在支撑列括号内），便于机械统计。
-> 行号基准：**代码冻结 commit `15e03bb`**（此后所有笔均为 docs/test，代码行号不再变化）。`v1.1.0` tag = `624db37` 早于该点，`index.js`/`cg-status.js`/`identity.js` 三处在 tag 树会偏移。
+> 行号基准：src 以 commit **`15e03bb`** 为准（此后无 src 变更，最后笔 src 变更即 `15e03bb` 自身）；`package.json` 行号随元数据笔漂移，以当前树现读为准。`v1.1.0` tag = `624db37` 早于该点，`index.js`/`cg-status.js`/`identity.js` 三处在 tag 树会偏移。
 
 | 本文陈述 | 支撑 | 档位 |
 |---|---|---|
-| 安装命令可照抄执行 | `packages/dsh-context-governance/install.ps1`（**1.1.0 及更早**：不在 tag 树、也不在 Release zip 内，zip 用户须从仓库另取；**1.1.1 起纳入发布面**，zip 与 npm tarball 均含，包文件数 50） | A |
+| 安装命令可照抄执行 | `packages/dsh-context-governance/install.ps1`（**1.1.0 及更早**：不在 tag 树、也不在 Release zip 内，zip 用户须从仓库另取；**1.1.1 起 `files` 纳入该脚本**；两产物条目数出包后实测） | A |
 | 脚本幂等 / `-Uninstall` / `-DryRun` | `install.ps1:59-60`（参数）+ `:534`（无变化则不改写） | A |
 | 四档 profile，`research` 完全不提前压 | `src/policy.js:43-47`（`:47` = `research: Object.freeze({ 'compact.early': false })`） | A |
 | 记忆按会话隔离 | `src/memory/session-store.js:149`（按完整 `sessionId` 建目录）+ `:145`（空 id 直接抛错）；可复跑 `node --test test/c38-shared-import.test.mjs` | A |

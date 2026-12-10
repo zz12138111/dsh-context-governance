@@ -1,7 +1,7 @@
 # 真插件安装/升级 Runbook（`dsh-context-governance`）
 
 > 状态：**1.0 已执行（2026-10-26：隔离 profile 装/卸/回滚全过；见 `analysis/req-20261025-12/1.0-10条-复验/08-install/`）**。本文档由 00/用户照着操作；开发会话不安装、不重启、不改 `cordis.patch.yml`。
-> 适用：DSH Desktop `0.2.1-rc.3`（asar；旧运行缓存可能显示 rc.2；**1.1.0 起 `engines.dsh` 为双区间**，见 `packages/dsh-context-governance/package.json` 的 `engines` 段（1.1.1 包面 `:50-52`）；本文步骤在 `0.2.1-rc.3` 实测），profile 目录 = `<profile-dir>`（例如 `$DSH_HOME/profiles/desktop`）。
+> 适用：DSH Desktop `0.2.1-rc.3`（asar；旧运行缓存可能显示 rc.2；**1.1.0 起 `engines.dsh` 为双区间**，见 `packages/dsh-context-governance/package.json` 的 `engines` 段（当前 HEAD `:50-53`）；本文步骤在 `0.2.1-rc.3` 实测），profile 目录 = `<profile-dir>`（例如 `$DSH_HOME/profiles/desktop`）。
 > 改动依据：2026-10-25 实测——`dsh plugin add` 会 prune（`Packages: -33`）、把 compression redirect 挪进 `node_modules\.ignored`、并用 `link:` 写 lock；本 Runbook **完全绕开 pnpm**。**该次实测的终端输出未随仓归档**（B 档历史读数）。
 > 相关：架构 §10“安装/升级约束”；`packages/dsh-context-governance/cordis.patch.yml`；`packages/cg-stub/README.md`（redirect 恢复脚本）。
 >
@@ -470,12 +470,12 @@ DSH 启动失败诊断：CLI 路径会写 `%USERPROFILE%\.dsh\logs\startup-*.log
 
 > **A** = 可复跑命令+输出行 / 可打开的 `文件:行`；**B** = 历史读数或负命题，**非可复跑**；**C** = 环境前置，**未验证/需真机/当刻状态**。**档位列只写单字母**。
 > 覆盖范围：本文的**事实性陈述**（路径、默认值、脚本行为、历史读数分级）。**操作步骤本身不列入**（§3–§7 是让人照着做的指令，不是待核验断言）。
-> 行号基准：**代码冻结 commit `15e03bb`**（此后所有笔均为 docs/test，代码行号不再变化）；⚠️ `install.ps1` **不在 `v1.1.0` tag 树内**（`0640cd8` 才加入）→ 按 1.1.0 tag 检出时不存在；**1.1.1 起纳入发布面（50 文件）**。
+> 行号基准：src 以 commit **`15e03bb`** 为准（此后无 src 变更，最后笔 src 变更即 `15e03bb` 自身）；`package.json` 行号随元数据笔漂移，以当前树现读为准；⚠️ `install.ps1` **不在 `v1.1.0` tag 树内**（`0640cd8` 才加入）→ 按 1.1.0 tag 检出时不存在；**1.1.1 起 `files` 纳入该脚本（两产物条目数出包后实测）**。
 
 | 本文陈述 | 支撑 | 档位 |
 |---|---|---|
 | 1.0 装/卸/回滚已在隔离 profile 执行过 | `analysis/req-20261025-12/1.0-10条-复验/08-install/` 目录在库内（含 `rollback/`） | A |
-| `engines.dsh` 1.1.0 起为双区间 | `packages/dsh-context-governance/package.json` 的 `engines` 段（1.1.1 包面 `:50-52`） | A |
+| `engines.dsh` 1.1.0 起为双区间 | `packages/dsh-context-governance/package.json` 的 `engines` 段（当前 HEAD `:50-53`） | A |
 | `install.ps1` 写 `dependencies[…]="file:…"` | `install.ps1:459`（值构造）+ `:596`（写入） | A |
 | `install.ps1` 追加 `dsh.profile.bundles`（幂等：`bundleCount -eq 0` 才加） | `install.ps1:601`、`:617-618` | A |
 | `install.ps1` 建 junction | `install.ps1:578` | A |
@@ -493,7 +493,7 @@ DSH 启动失败诊断：CLI 路径会写 `%USERPROFILE%\.dsh\logs\startup-*.log
 | `cg-stub` 恢复脚本存在 | `packages/cg-stub/README.md`（`Test-Path` True） | A |
 | 宿主版本读法：`resources/app.asar` 的 `package.json` 或 `dsh --version` | 命令可复跑 | A |
 | 全量测试现状 | `cd packages/dsh-context-governance; node --test "test/*.test.mjs"` → `pass 705 / fail 0` | A |
-| `npm pack --dry-run --json` 当前 files 面 | `packages/dsh-context-governance/package.json:32-37`（`src`、`lib/client.js`、`README.md`、`cordis.patch.yml`、`install.ps1`）；1.1.1 已含，包面 50 文件 | A |
+| `npm pack --dry-run --json` 当前 files 面 | `packages/dsh-context-governance/package.json:32-38`（`src`、`lib/client.js`、`README.md`、`cordis.patch.yml`、`install.ps1`）；1.1.1 起 `files` 含该脚本（发布面条目数出包后实测） | A |
 | `dsh plugin add` 会 prune（`Packages: -33`）、挪 redirect、写 `link:` | 2026-10-25 实测；**终端输出未随仓归档** | B |
 | §2.1 P4 演练读数（deps 0→1、bundles 2→3、14→14、106 B、6→6、108 B） | `P4-drill-20261026-200123/` 现存仅 1 个 md，**原始读数未归档** | B |
 | §10 `cg-stub` 验证 3–5 次 apply | 无归档输出 | B |

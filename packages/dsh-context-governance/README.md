@@ -251,15 +251,15 @@ node --test "test/*.test.mjs"
 ## 证据索引
 
 > **A** = 可复跑命令+输出行 / 可打开的 `文件:行`；**B** = 历史留痕、估算或负命题，**非可复跑承诺**；**C** = 环境前置，**未验证/需真机**。**档位列只写单字母**。
-> 覆盖范围：本文中**可外部核验的硬陈述**（数字、默认值、路径、行为判据）；纯设计意图/示例不单列。行号基准：**代码冻结 commit `15e03bb`**（此后所有笔均为 docs/test，代码行号不再变化）。⚠️ 本包 `install.ps1` **不在 `v1.1.0` tag 树内**（`0640cd8` 才加入）→ 按 1.1.0 tag 检出时不存在；**1.1.1 起纳入发布面（zip 与 npm tarball 均含，包文件数 50）**。
+> 覆盖范围：本文中**可外部核验的硬陈述**（数字、默认值、路径、行为判据）；纯设计意图/示例不单列。行号基准：src 以 commit **`15e03bb`** 为准（此后无 src 变更，最后笔 src 变更即 `15e03bb` 自身）；`package.json` 行号随元数据笔漂移，以当前树现读为准。⚠️ 本包 `install.ps1` **不在 `v1.1.0` tag 树内**（`0640cd8` 才加入）→ 按 1.1.0 tag 检出时不存在；**1.1.1 起 `files` 纳入该脚本（两产物条目数出包后实测）**。
 
 | 本文陈述 | 支撑 | 档位 |
 |---|---|---|
 | 版本以 `package.json` 为唯一来源 | `packages/dsh-context-governance/package.json:3`（`"version"`） | A |
 | 已发布 `v1.1.0` / 包面锚 `52e5fe8` / 49 文件 / 282,986 B / SHA256 | `git cat-file -p v1.1.0` → 对象 `341f0f7` → commit `624db37`；`(tar -tf dist\dsh-context-governance-1.1.0-rc.19.zip \| Measure-Object).Count` → `49`；`(Get-Item …).Length` → `282986`；`(Get-FileHash … -Algorithm SHA256).Hash` → `A3AAD8CD…C02F9846` | A |
 | `install.ps1` 三步（备份 / `file:` 依赖 + bundles / junction） | `install.ps1:585`、`:459`+`:596`、`:601-618`、`:578` | A |
-| 1.1.0 及更早的 Release zip **不含** `install.ps1`（49 项）；1.1.1 起纳入发布面（zip 与 npm tarball 均含，50 文件） | `package.json` 的 `files` 段（1.1.1 包面 `:32-37`，含 `install.ps1`）；产物实测：1.1.0 rc.19 zip 49 条目无该脚本，1.1.1 zip 与 npm tarball 各 50 条目均含（`tar -tf` 可数） | A |
-| `engines.dsh` 双区间、0.3.0+ 拒载 | `package.json` 的 `engines` 段（1.1.1 包面 `:50-52`） | A |
+| 1.1.0 及更早的 Release zip **不含** `install.ps1`（49 项）；1.1.1 起 `files` 白名单纳入该脚本，**两产物 50 条目待出包后实测** | `package.json` 的 `files` 段（当前 HEAD `:32-38`，含 `install.ps1`）；1.1.0 rc.19 zip 49 条目无该脚本（`tar -tf` 可数）；1.1.1 实测 50/含脚本后再升 A | B |
+| `engines.dsh` 双区间、0.3.0+ 拒载 | `package.json` 的 `engines` 段（当前 HEAD `:50-53`） | A |
 | 摘要条目 8 行 / 整段 800 字符 | `src/memory/header.js:22-23`；整段硬截断 `:128` | A |
 | 历史实测约 69 tokens | `analysis/req-20261025-11/T3-评测记录.md:29`（3 条 / 276 字符）；算式 `src/memory/header.js:156` | B |
 | 默认 60% 提前压 | `src/policy.js:14` = `'compact.at': 0.60,` | A |

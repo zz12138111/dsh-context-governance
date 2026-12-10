@@ -118,14 +118,14 @@ pwsh -NoProfile -File .\dsh-context-governance\packages\dsh-context-governance\i
 ## 证据索引
 
 > 口径：**A** = 可复跑命令+输出行，或可打开的 `文件:行`（打开即命中陈述）；**B** = 观感/估算，**非承诺**；**C** = 环境前置，**未验证/需真机**。**档位列只写 `A`/`B`/`C` 单字母**（补充说明在支撑列括号内），便于机械统计。
-> 行号基准：**代码冻结 commit `15e03bb`**（此后所有笔均为 docs/test，代码行号不再变化）。`v1.1.0` tag = `624db37` **早于该冻结点**，`src/index.js`、`src/commands/cg-status.js`、`src/roots/identity.js` 三处在 tag 树会偏移；**`install.ps1` 不在 `v1.1.0` tag 树内**（`0640cd8` 才加入）→ 按 1.1.0 tag 检出时该文件不存在；**1.1.1 起纳入发布面（zip 与 npm tarball 均含，包文件数 50）**。距离数字不写死，以 `git rev-list --count v1.1.0..15e03bb` 现读为准。
+> 行号基准：src 以 commit **`15e03bb`** 为准（此后无 src 变更，最后笔 src 变更即 `15e03bb` 自身）；`package.json` 行号随元数据笔漂移，以当前树现读为准。`v1.1.0` tag = `624db37` **早于该冻结点**，`src/index.js`、`src/commands/cg-status.js`、`src/roots/identity.js` 三处在 tag 树会偏移；**`install.ps1` 不在 `v1.1.0` tag 树内**（`0640cd8` 才加入）→ 按 1.1.0 tag 检出时该文件不存在；**1.1.1 起 `files` 纳入该脚本（两产物条目数出包后实测）**。距离数字不写死，以 `git rev-list --count v1.1.0..15e03bb` 现读为准。
 
 | 本文陈述 | 支撑 | 档位 |
 |---|---|---|
 | 窗口到 60% 提前压 | `packages/dsh-context-governance/src/policy.js:14` = `'compact.at': 0.60,` | A |
 | `armed` 默认为开 | `packages/dsh-context-governance/src/policy.js:16` = `'compact.early.armed': true,` | A |
-| `engines.dsh` 双区间 / 0.3.0+ 拒载 | `packages/dsh-context-governance/package.json` 的 `engines` 段（1.1.1 包面 `:50-52`，上界 `<0.3.0-0`） | A |
-| Node `>=22.19.0` | `packages/dsh-context-governance/package.json` 的 `engines.node`（1.1.1 包面 `:51`） | A |
+| `engines.dsh` 双区间 / 0.3.0+ 拒载 | `packages/dsh-context-governance/package.json` 的 `engines` 段（当前 HEAD `:50-53`，上界 `<0.3.0-0`） | A |
+| Node `>=22.19.0` | `packages/dsh-context-governance/package.json` 的 `engines.node`（当前 HEAD `:51`） | A |
 | header 条目 8 行 / 整段 800 字符 | `packages/dsh-context-governance/src/memory/header.js:22-23`（`maxLines: 8` / `maxChars: 800`）；硬截断 `:128` | A |
 | 实测约 69 tokens | 历史实测快照：`analysis/req-20261025-11/T3-评测记录.md:29`（3 条、`totalChars=276`、`tokensInjected=69`）；算式 `src/memory/header.js:156` = `Math.ceil(text.length / 4)`（随条目内容变化，非固定值） | B |
 | 会话指针库 `<DSH home>/context-governance/sessions/<sessionId>/` | `packages/dsh-context-governance/src/memory/session-store.js:149` | A |
