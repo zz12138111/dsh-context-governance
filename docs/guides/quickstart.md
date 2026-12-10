@@ -103,6 +103,6 @@ PowerShell 5.1 若被 ExecutionPolicy 拦住，用 `powershell -NoProfile -Execu
 | 宿主原生触发点 69.34%（本机实测） | 本机实测窗口值；受模型输出预留下限影响，**换模型会变**（**需真机**） | C |
 | 每次压缩写 `compaction-cost` | `src/audit.js:230`（白名单）+ `src/compress/runtime.js:1843`（发出点） | A |
 | 单次重建开销约 3.4KB/次 | 无取数行（**估算**） | B |
-| 去重清理 / 跨会话账单尚未交付 | 无取数行（属"未实现"陈述；代码中无对应事件/命令）（**非承诺**，仅说明"未做"） | B |
+| 去重清理 / 跨会话账单尚未交付 | 负向命令各 0 命中：`git grep -n -E "purge\|garbageCollect\|collectGarbage\|\bgc\(\|dedupeAll" b9dad13 -- packages/dsh-context-governance/src` → **0 命中（exit=1）**；`git grep -n -i -E "aggregate\|across-session\|crossSession\|billing" b9dad13 -- packages/dsh-context-governance/src` → **0 命中（exit=1）**。边界：**写入时去重已实现**（`src/memory/store.js:1010-1011`），故本条只指「存量批量清理」与「跨会话汇总」未交付 | A |
 | 不能阻止 `rm -rf` | 能力边界声明（**非承诺**） | B |
 | Windows + DSH Desktop；PS 5.1 需 Bypass | 无真机取数行（本机 Win11）（**需真机**） | C |

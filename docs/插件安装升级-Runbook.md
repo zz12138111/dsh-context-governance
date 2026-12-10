@@ -335,7 +335,7 @@ pwsh -NoProfile -File '<shared>\check-env.ps1'
   }
   ```
 - **`.ignored` 两份 redirect 副本取哪一份**：优先用 `.backup-cg-*/dsh-compaction-basic`。只有备份缺失时才用 `.ignored`，判据是 **`package.json.version === '0.1.0-context-zip'`**；两份都满足时取 `LastWriteTime` 较新的，并在移回后立即断言版本。不要只看目录名（`_1` 不保证更新）。
-- **备份清理**：保留最近 **3** 份，超过的按名字（含时间戳）删旧；不要删仍在回滚窗口内的那份：
+- **备份清理（人工步骤，插件不自动做）**：保留最近 **3** 份，超过的按名字（含时间戳）删旧；不要删仍在回滚窗口内的那份（`install.ps1` 只列出备份、**从不裁剪**，见 §11 索引）：
   ```powershell
   $old = Get-ChildItem $prof -Directory -Filter '.backup-cg-*' | Sort-Object Name -Descending | Select-Object -Skip 3
   $old | ForEach-Object { Write-Host "可删除: $($_.FullName)" }   # 确认后再 Remove-Item -Recurse
@@ -446,7 +446,7 @@ DSH 启动失败诊断：CLI 路径会写 `%USERPROFILE%\.dsh\logs\startup-*.log
 | §2.1 P4 演练读数（deps 0→1、bundles 2→3、14→14、106 B、6→6、108 B） | `P4-drill-20261026-200123/` 现存仅 1 个 md，**原始读数未归档** | B |
 | §10 `cg-stub` 验证 3–5 次 apply | 无归档输出 | B |
 | BOM 事故（PS 5.1 写 BOM → `JSON.parse` 失败） | 历史事故记录，无归档日志 | B |
-| 备份保留「最近 3 份」 | 实现存在（`Get-BackupFiles`），本轮未逐条取行号 | B |
+| 备份清理：保留最近 3 份（**人工运维规则**） | 规则出处：本文 §6「备份清理」条目——**是让人手工执行的步骤，不是插件行为**。插件侧只为「列出备份 + 从不自动裁剪」：`install.ps1:314-321`（`Get-BackupFiles` 只枚举并按名排序，**无裁剪逻辑**）、`:682`（明示「已保留历史备份 N 个（`package.json.bak-*`，审计用，**不随卸载删除**）」）；全脚本无备份删除路径 | A |
 | 端口 18769/18770/18771 无监听 | 当刻环境状态，非长期断言 | C |
 | redirect 版本必须 `0.1.0-context-zip` | 本机当刻环境值（随宿主/已装件变化） | C |
 | `Get-CgProfileState` 样例 14/17/0.1.0-context-zip/True/True | 本机样例值；通用判据是「装前快照 +1」 | C |

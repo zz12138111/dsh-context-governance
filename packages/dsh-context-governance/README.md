@@ -268,8 +268,8 @@ node --test "test/*.test.mjs"
 | `.git` 不再是闸门（有 session id 即受治） | `src/roots/identity.js:220-223`（`inferAttachRoot`：`.git` 根 → cwd 归一） | A |
 | 去重已在 1.0.3 实现（同标题合并） | `src/memory/store.js:1010-1011`（`#findRecentByTitle` 命中即返回既有条目） | A |
 | 短键 ≥8 字符前缀近似 | `src/memory/contract.js:172`、`:185-186` | A |
-| 对存量重复的批量清理未交付 | 全仓无 purge/GC 入口（负命题，`git grep -i 'purge\|gc'` 无写入路径） | B |
-| 跨会话汇总账单未交付 | 仅单会话 `lastCost`（`src/compress/runtime.js:204`/`:1872`，展示 `src/commands/cg-status.js:60-68`）；无聚合模块 | B |
+| 对存量重复的批量清理未交付 | `git grep -n -E "purge\|garbageCollect\|collectGarbage\|\bgc\(\|dedupeAll\|dedupeExisting" b9dad13 -- packages/dsh-context-governance/src` → **0 命中（exit=1）**。边界：**写入时去重已实现**（`src/memory/store.js:1010-1011`），故只能写「存量批量清理」未交付 | A |
+| 跨会话汇总账单未交付 | `git grep -n -i -E "aggregate\|across-session\|crossSession\|billing" b9dad13 -- packages/dsh-context-governance/src` → **0 命中（exit=1）**；正证只有单会话：`src/compress/runtime.js:1843`（每周期一条、带 `sessionId`），展示层 `src/commands/cg-status.js:68-69` 只读 `last-cost` | A |
 | `mem_write` 5 个 op | `src/tools/mem-tools.js:49` | A |
 | `mem_query` 带 ids ≤20 | `src/tools/mem-tools.js:438-440` | A |
 | 凭据 8 条正则 / 6 厂商族，写入前拒 | `src/memory/contract.js:61-70` + `:73` | A |
@@ -286,10 +286,10 @@ node --test "test/*.test.mjs"
 | 命令面 8 条；`/cg compact now`、`/cg cost` 未实现 | `src/commands/cg-status.js:875/942/980/993/1029/1035`；`now`/`cost` 走 usage 分支 `:1047` | A |
 | 测试 705/705 | `node --test "test/*.test.mjs"` → `pass 705 / fail 0` | A |
 | 历史「486/486 ×3」「488/488」 | **无归档日志**（`test-run-*.log`、`p3-fix-full-final.log` 在 `git ls-files` 与磁盘均不存在），不可复核，仅作沿革 | B |
-| orphaned journal 只归档、无 TTL/GC | 无 GC 实现（负命题） | B |
-| EBUSY 不宣称零抖动 | 无取数行 | C |
-| 只读根 `protection=unavailable` + `b1-host-native-unprotected` | 无取数行（P4 演练报告在库，数字无逐条归档） | C |
-| 多根 registry/store pool、v1→v2 迁移 | 实现存在（`src/roots/registry.js`、`src/root-state.js`），本轮未逐条取行号 | B |
+| orphaned journal 只归档、无 TTL/GC | `git grep -n -i -E "orphan[^\n]{0,80}(delete\|remove\|unlink\|purge\|gc\b)" b9dad13 -- packages/dsh-context-governance/src` → **0 命中（exit=1）**；正证「不删除」：`src/memory/store.js:700-701`（注释「归档到 `protection/orphaned/`，**不删除**；P3 不做 TTL/GC」）。注：`store.js:738` 的 `fs.rm` 删的是**源 journal**（归档副本写完之后），不是 orphaned 归档件 | A |
+| EBUSY 不宣称零抖动 | 机制：`src/compress/runtime.js:580`（`EACCES/EPERM/EROFS/ENOSPC/EBUSY` → `#setReadOnly`）、`:2082`（同款第二处）。读数**需真机**：Windows 本机 / 桌面 `desktop` profile / **需重启**（先停 DSH 实例再跑，避免残留句柄）/ 当刻状态（当刻运行实例数与残留句柄；历史 486-488 原始日志未归档、不可复核） | C |
+| 只读根 `protection=unavailable` + `b1-host-native-unprotected` | **机制可 A 档**：`src/compress/runtime.js:1976-1988`（`#markHostNativeUnprotected` → `protection:'unavailable'` + `b1-host-native-unprotected` 审计 `:1987`、`protection-skip` `:1988`）。**读数需真机**：Windows 本机 / 桌面 `desktop` profile / **无需重启**（每个 compaction start 调 `#refreshReadOnly()` 重试恢复，`:421`、`:2472`）/ 当刻状态（当刻根可写性；P4 演练报告在库，数字无逐条归档） | C |
+| 多根 registry/store pool、v1→v2 迁移 | registry：`src/roots/registry.js:102`（`class RootRegistry`）、`:448`（`resolveSessionRoot`）、`:452`（`#resolveSessionRootInner`）；store pool：`src/roots/store-pool.js:25`（`class RootStorePool`）、`:189`（`get`）、`:283`（`closeIdle`）；v1→v2：`src/root-state.js:443`（`loadStateV2`）、`:468`（判 `version`）、`:474`（`buildV2FromV1`）、`:479`（写 `.v1.bak`）、`:369`/`:373`（`copyFileSync` 落备份） | A |
 
 
 

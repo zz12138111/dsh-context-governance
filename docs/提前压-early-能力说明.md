@@ -112,3 +112,46 @@
 3. **profile `research` 恒关**：`compact.early=false`，`/cg status` 显示 `off (policy:…)`；接线层落 `early-skipped`（reason=`out-of-scope`）。
 4. **阈值落点不可用时整条通道显示关**：`compact.at` 被层拒绝回落等情况下，`early=` 显示 `off (<reason>)` 而不是 `on`（`src/policy.js:340-358`），避免「显示了 on 却永远不触发」。
 5. **`trigger=manual` 不代表用户手动压**：走宿主 `compactNow` API 的调用都被标 `manual`，插件的提前压显式传 `'early-auto'`（`docs/review-0.2.4-提前压启用.md:80`）；解读审计时不要据此写「用户手动压过」。
+
+## 8. 证据索引
+
+> **A** = 可复跑命令+输出行 / 可打开的 `文件:行`；**B** = 估算或负命题，**非承诺**；**C** = 环境前置，**未验证/需真机**。**档位列只写单字母**。
+> 行号基准：**代码冻结 commit `15e03bb`**（此后所有笔均为 docs/test，代码行号不再变化）。`v1.1.0` tag = `624db37` 早于该点，`index.js`/`cg-status.js`/`identity.js` 三处在 tag 树会偏移。
+
+| 本文陈述 | 支撑 | 档位 |
+|---|---|---|
+| 主路径：`turn/end` 后按根串行调 `check(session)` | `src/compress/root-guards.js:247`、`:269-275` | A |
+| 同一订阅内延迟约 50ms 补查（非独立定时器） | `src/compress/early-wiring.js:518-529` | A |
+| 判定是纯函数 `decideEarly()`，只判断不触发 | `src/compress/early-gate.js:48-81` | A |
+| 归域门顺序（armed → policy → `out-of-scope` → `skipReason` → `guard-unavailable` → `read-only`） | `src/compress/early-wiring.js:261-301`；`out-of-scope` 枚举 `src/scope.js:22` | A |
+| `policy.early=false`（`research` 档）落 `out-of-scope`，不是 `disabled` | `src/compress/early-wiring.js:283-285` | A |
+| 12 条判定顺序与 skip 码 | `src/compress/early-gate.js:64-80`（`:64` disabled / `:65` not-armed / `:66` turn-in-progress / `:67` not-idle / `:68` compaction-in-progress / `:69` no-agent / `:70` no-engine / `:71` cooldown / `:72` min-delta / `:73-75` unknown-pressure / `:76` below-threshold / `:77-79` near-native / `:80` force） | A |
+| 阈值 `at` 默认 0.60 | `src/policy.js:14` | A |
+| `native−0.02` 不抢宿主 | `src/policy.js:57`（`WINDOW_USABLE_MARGIN = 0.02`） | A |
+| preProtect 必须在 `compactNow` 之前；失败不调用 | `src/compress/early-wiring.js:367-391`（失败码 `:378` = `protection-prewrite-failed`） | A |
+| 设计前置：gate 层分 `turn-in-progress` / `not-idle` 两码 | `src/compress/early-gate.js:66-67` | A |
+| 执行器再判一次，合成 `not-idle` | `src/compress/early.js:72` | A |
+| 接线层恒传 `turnEnded:true, agentIdle:true`（idle 是假设） | `src/compress/early-wiring.js:338-341`、`:401-403` | A |
+| 宿主 busy → `early-aborted`（不是 `not-idle`） | `src/compress/early.js:83`（`isBusyCompactionError`）；映射 `early-wiring.js:507` | A |
+| agent 句柄取法：`agents.list()` 按 `session.id` 查 | `src/compress/early-wiring.js:43-53` | A |
+| 引擎取法：`agentPresets.serviceFor(agent,'compaction')` 且须有 `compactNow` | `src/compress/early-wiring.js:55-64` | A |
+| 调用形态 `compactNow(agent, signal, 'early-auto')` | `src/compress/early-wiring.js:400`；`src/compress/early.js:80` | A |
+| `early` **不依赖** `ctx.compaction`（不可见只影响 warn 与 status） | `src/index.js:1231-1248`（`compactionCause` 派生） | A |
+| `armed` 内置默认 `true` | `src/policy.js:16`（`POLICY_DEFAULTS`） | A |
+| 接线取 policy 值 `=== true` | `src/index.js:1587-1590`（`getArmed`） | A |
+| 函数入参默认 `false` 只是兜底、不作产品默认 | `src/compress/early-gate.js:50`、`src/compress/early.js:48` | A |
+| 关闭路径：配置 `compact.early.armed=false` / `/cg compact disarm` | `src/commands/cg-status.js:952-967` | A |
+| `/cg set` 不能改 `armed`（显式拒） | `src/commands/cg-status.js:741-744` | A |
+| 项目层不得设 `armed`，且不清空整层 | `src/policy.js:180-186` | A |
+| `armed=false` 时接线完全静默（不审计/不取服务/不排定时器） | `src/compress/early-wiring.js:262-263` | A |
+| 三种结果事件映射（`accepted`→forced / `busy`→aborted / 其余→failed） | `src/compress/early-wiring.js:496-515`；白名单 `src/audit.js:259`（forced）、`:260`（aborted） | A |
+| `early-skipped` 在事件白名单内 | `src/audit.js:258` | A |
+| `early-report-wait` 的 reason 取值 | `src/audit.js:263`（注释 `:262` 给 `timeout\|mismatch\|error`） | A |
+| `early-forced-reconciled` 为迟到回填行 | `src/audit.js:265`（注释 `:264`） | A |
+| 等待本 cycle 报告上限 `EARLY_REPORT_WAIT_MS = 60000` | `src/compress/runtime.js:55` | A |
+| 真机样本：`early-forced` 18 / `reconciled` 11 / `start-reused` 15 / `aborted` **0** | 命令：`Select-String '"event":"early-forced"' memory\governance\audit.jsonl \| Measure-Object -Line`；源为**工作区审计**（用户级 `root-audit-*.jsonl` 不记 early）。**取数时点 2026-12-10 22:5x；日志持续增长，引用须重数** | A |
+| `research` 档 `/cg status` 显示 `off (policy:…)` | `src/policy.js:340-358`（`earlyText` 派生） | A |
+| 阈值落点不可用时整条通道显示 `off (<reason>)` | `src/policy.js:340-358` | A |
+| `trigger=manual` 不代表用户手动压 | `docs/review-0.2.4-提前压启用.md:80` | A |
+| 收益没有 A/B 量化 | 无取数行（**非承诺**） | B |
+| 单次重建开销约 3.4KB/次 | 无取数行（**估算**） | B |
