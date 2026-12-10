@@ -41,13 +41,14 @@ PowerShell 5.1 若被 ExecutionPolicy 拦住，用 `powershell -NoProfile -Execu
 
 ## 怎么用？
 
-装完就能用，默认全部开启。
+装完就能用：压缩策略、压缩前保护与回注、审计与状态**默认生效**；**提前压（`early`）默认关**，要显式开启（见下）。
 
 - **看状态**：`/cg status`
 - **给这个会话换档**：`/cg profile review`（或 `batch` / `coding` / `research`）
 - **临时改阈值**（只影响本会话，重启回默认）：`/cg set compact.at=0.65`
 - **关掉本会话的提前压**：`/cg compact disarm`
 - **全局关掉**：在插件配置里设 `compact.early.armed=false`，重启生效
+- **提前压什么时候会动手、依赖什么、失败看到什么码**：见 **[提前压（early）能力说明](../提前压-early-能力说明.md)**
 
 ## 🚫 它不做什么（重要提醒）
 

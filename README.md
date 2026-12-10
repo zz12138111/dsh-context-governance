@@ -49,7 +49,7 @@ pwsh -NoProfile -File .\dsh-context-governance\packages\dsh-context-governance\i
 
 ## 快速上手
 
-见 **[快速上手 —— 上下文治理插件](docs/guides/quickstart.md)**。装好默认就工作：窗口到 **60%** 找安全时机提前压；新会话 header 最多 **8 行 / 800 字符**（实测约 69 tokens）。
+见 **[快速上手 —— 上下文治理插件](docs/guides/quickstart.md)**。装好默认生效的是压缩策略、压缩前保护与回注、审计与状态；窗口到 **60%** 找安全时机**提前压**这一通道**默认关**（`armed=false`，需显式开启，见 [提前压（early）能力说明](docs/提前压-early-能力说明.md)）；新会话 header 最多 **8 行 / 800 字符**（实测约 69 tokens）。
 
 ## 命令
 
