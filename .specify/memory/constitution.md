@@ -55,3 +55,10 @@
 - Lineage is mandatory: every new directory states in its `spec.md` header which earlier directory (or tag) it supersedes.
 - `specs/` is version-controlled — audit trail matters more than repository noise.
 - `plan.md` and `tasks.md` are delivery artifacts inside their own directory; they are not co-equal sources of intent across versions.
+
+## Clarification Closure (2026-12-12, user decision)
+
+- 理由：我们不是实时在线评审，clarify 不可能靠"人坐在那里一次次回答"；因此用**里程碑**当关闭器，而不是等无人回应的会话。
+- clarify 产生的问题必须在 **M1（批次截点 / 进入 plan 之前）**关闭；未关闭项一律不得进入 plan。
+- 关闭 = 留下明确答案 + 依据时点；**答案中的产品决策只能来自用户**，模型只能给"默认 + 依据 + 待确认"，不得自行拍板。
+- 未能在 M1 关闭的问题 → 记入下一版 backlog（显式列出），本版按"已知未决"放行，不得沉默带过。

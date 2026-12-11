@@ -1,0 +1,17 @@
+verify-spec-001-1.1.2 · Success Criteria 断言
+root: D:\DS-PROJECT\DSH插件开发
+zip : D:\DS-PROJECT\DSH插件开发\dist\dsh-context-governance-1.1.1.zip
+tgz : D:\DS-PROJECT\DSH插件开发\tests\probe-1.1.2\run\modified.tgz
+
+file:///D:/DS-PROJECT/DSH%E6%8F%92%E4%BB%B6%E5%BC%80%E5%8F%91/tests/verify-spec-001-1.1.2.mjs:224
+      const pkgEntry = [...packed.keys()].find((k) => k === 'package.json');
+                                  ^
+
+TypeError: packed.keys is not a function or its return value is not iterable
+    at checkSc001 (file:///D:/DS-PROJECT/DSH%E6%8F%92%E4%BB%B6%E5%BC%80%E5%8F%91/tests/verify-spec-001-1.1.2.mjs:224:35)
+    at file:///D:/DS-PROJECT/DSH%E6%8F%92%E4%BB%B6%E5%BC%80%E5%8F%91/tests/verify-spec-001-1.1.2.mjs:291:1
+    at ModuleJob.run (node:internal/modules/esm/module_job:561:25)
+    at async node:internal/modules/esm/loader:647:26
+    at async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:101:5)
+
+Node.js v24.20.0

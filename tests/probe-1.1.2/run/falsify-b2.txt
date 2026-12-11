@@ -1,0 +1,27 @@
+verify-spec-001-1.1.2 · Success Criteria 断言
+root: D:\DS-PROJECT\DSH插件开发
+zip : D:\DS-PROJECT\DSH插件开发\dist\dsh-context-governance-1.1.1.zip
+tgz : D:\DS-PROJECT\DSH插件开发\tests\probe-1.1.2\run\modified.tgz
+
+SC-004: FAIL
+  - tag v1.1.1 类型: tag
+  - tag 对象: d6c0a8e2cb7490073a6ee085a7d7a054faa5bf80（期望 d6c0a8e2cb7490073a6ee085a7d7a054faa5bf80）
+  - peeled commit: 266723f6c5a6398c953a57303d7a89d220ca959f（期望 266723f6c5a6398c953a57303d7a89d220ca959f）
+  - zip: 295595 B / EB11FC51B051B4F7… （期望 295595 B / EB11FC51B051B4F7…）✓
+  - tgz: 260012 B / 89CD7171300349B7… （期望 262578 B / F1EE4D3F681BBE9B…）✗
+SC-002: FAIL
+  - zip 条目 50（顶层前缀 dsh-context-governance）/ tgz 条目 50（顶层前缀 package）
+  - onlyInZip=0 onlyInTgz=0 contentDiff=1
+  - 条目数期望 50×2: ✓
+  -   contentDiff 示例: README.md
+SC-001: FAIL
+  - 检查内部异常: ENOENT: no such file or directory, open 'C:\Users\19091\AppData\Local\Temp\sc001-jewMxp\package.json'
+SC-003: BLOCKED(env)
+  - HEAD engines.dsh = ">=0.2.1-rc.2 <0.2.2-0 || >=0.2.2-rc.3 <0.3.0-0"
+  - 声明拒载 0.3.x: ✓；spec 有 0.3.x 验证记录: ✓
+  - ⚠ 已有 0.3.x 验证记录但声明仍拒载——不判错，但需记录为何不扩
+  - 0.3.x 宿主行为（安装结果与声明逐字一致）: 需 0.3.x 隔离环境，当前宿主 0.2.2-rc.5
+  - → 本地前置断言通过则标 BLOCKED(env)，不伪装 PASS
+
+SUMMARY: PASS=0 FAIL=3 BLOCKED=1
+RESULT: FAIL

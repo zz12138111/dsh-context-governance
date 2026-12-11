@@ -98,9 +98,13 @@
 ### Measurable Outcomes
 
 - **SC-001**: npm 决策在 spec/验收单中可查，且与执行后 30 天内的 registry 状态一致（补发则 `npm view` 可得；不补发则记录 404）。
+  - 判定方法：`阻断(network)` — 本地可查（spec/验收单文本与决策记录）；registry 部分需联网 `npm view`，当前环境 CF/登录不可控、无法执行。落地物：`tests\verify-spec-001-1.1.2.mjs`（占位，路径以测试回执为准）。
 - **SC-002**: 若补发 1.1.1，registry tarball 与 Release zip 逐文件比对为 50/50、0 内容差异（npm 自动包含项除外），SHA 可复算。
+  - 判定方法：`可执行(部分)` — 本地可算 tarball ↔ zip 50/50（`dist\` 留档 262,578 B / `F1EE4D3F…`）；registry 侧需网络。当前读数：本地部分可复算；registry 部分阻断。落地物：`tests\verify-spec-001-1.1.2.mjs`（占位）。
 - **SC-003**: `engines.dsh` 决策落地后，0.3.x 宿主的安装结果（成功/拒载）与声明逐字一致，且可复现。
+  - 判定方法：`阻断(env)` — 本机无 0.3.x 宿主（现 `0.2.2-rc.5`），无法验证 0.3.x 安装行为。落地物：`tests\verify-spec-001-1.1.2.mjs`（占位）。
 - **SC-004**: 1.1.1 的 tag 对象、Release 附件 digest、zip 字节数与 1.1.1 收口时记录逐项相等（0 漂移）。
+  - 判定方法：`可执行` — 本地逐项比较（`git cat-file -p v1.1.1`、`rev-parse v1.1.1^{}`、`Get-FileHash`、`Get-Item`）；当前读数与 1.1.1 收口账（tag 对象 `d6c0a8e2…`→`266723f`、zip 295,595 B / `EB11FC51…`）一致。落地物：`tests\verify-spec-001-1.1.2.mjs`（占位）。
 
 ## Assumptions
 

@@ -1,0 +1,54 @@
+{
+  "name": "dsh-context-governance",
+  "version": "1.1.1",
+  "license": "MIT",
+  "author": "zz12138111",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "context-governance",
+    "compaction",
+    "memory",
+    "plugin"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zz12138111/dsh-context-governance.git",
+    "directory": "packages/dsh-context-governance"
+  },
+  "description": "上下文治理（M1）：任务态记忆文件 + 压缩前后不断线。零硬依赖薄治理层，压缩沿用宿主或 context-zip。",
+  "type": "module",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./memory": "./src/memory/index.js",
+    "./memory/contract": "./src/memory/contract.js",
+    "./memory/store": "./src/memory/store.js",
+    "./compress": "./src/compress/index.js",
+    "./tools": "./src/tools/mem-tools.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "lib/client.js",
+    "README.md",
+    "cordis.patch.yml",
+    "install.ps1"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "engines": {
+    "node": ">=22.19.0",
+    "dsh": ">=0.2.1-rc.2 <0.2.2-0 || >=0.2.2-rc.3 <0.3.0-0"
+  }
+}
