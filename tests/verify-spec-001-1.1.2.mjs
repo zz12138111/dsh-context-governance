@@ -9,8 +9,12 @@
  *   node tests/verify-spec-001-1.1.2.mjs --tgz=<path>    # 指定 tarball（否证演示用）
  *
  * 输出：每条 SC 一行 `SC-00x: PASS|FAIL|BLOCKED(<原因>)`，随后缩进给出读数；
- *       末两行 `SUMMARY: PASS=n FAIL=n BLOCKED=n` 与 `RESULT: PASS|FAIL`。
- * 退出码：0 = 无 FAIL（BLOCKED 不算失败，但计入 SUMMARY）；1 = 有 FAIL。
+ *       末三行 `SUMMARY: PASS=n FAIL=n BLOCKED=n`、`RESULT: PASS|FAIL`、`EXIT: <n> (<含义>)`。
+ *
+ * ## 退出码（三态，避免"跑了但没跑全"与"全跑通"混用同一个 0）
+ *   0 = 所有 SC 均 PASS（无 FAIL、无 BLOCKED）
+ *   1 = 存在 FAIL（有 FAIL 时优先返回 1，不论是否同时有 BLOCKED）
+ *   2 = 无 FAIL 但有 BLOCKED（"跑了但没跑全"：网络/环境条件不具备）
  *
  * 设计原则：能本地机器验的必须真验（SC-004 / SC-002 全部、SC-001 本地半、SC-003 本地半）；
  * 需要网络或 0.3.x 宿主的半段标 BLOCKED 并保留检查形状，不伪装成 PASS。
@@ -323,4 +327,10 @@ const blocked = results.filter((r) => r.status.startsWith('BLOCKED')).length;
 console.log('');
 console.log(`SUMMARY: PASS=${pass} FAIL=${fail} BLOCKED=${blocked}`);
 console.log(`RESULT: ${fail === 0 ? 'PASS' : 'FAIL'}`);
-process.exit(fail === 0 ? 0 : 1);
+const exitCode = fail > 0 ? 1 : blocked > 0 ? 2 : 0;
+const exitWhy =
+  exitCode === 1 ? `${fail} FAIL, ${blocked} BLOCKED`
+  : exitCode === 2 ? `no FAIL, ${blocked} BLOCKED`
+  : 'all SC PASS';
+console.log(`EXIT: ${exitCode} (${exitWhy})`);
+process.exit(exitCode);
