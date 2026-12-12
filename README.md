@@ -20,7 +20,7 @@
 
 - **Windows**（实测 Windows 11）；macOS / Linux 未验证。
 - **DSH Desktop**：`engines.dsh = ">=0.2.1-rc.2 <0.2.2-0 || >=0.2.2-rc.3 <0.3.0-0"`。
-  - 0.2.1 线实测到 `0.2.1-rc.3`；0.2.2 线以 `0.2.2-rc.3` 为下界；**0.3.0+ 拒载**。
+  - 0.2.1 线实测到 `0.2.1-rc.3`；0.2.2 线以 `0.2.2-rc.3` 为下界；**0.3.x 已声明（1.1.2 起）、未在本机验证**：安装不再拒载，运行时按 `observe-only` 降级（不承诺压缩治理）。
 - **Node.js `>=22.19.0`**。
 - 安装/卸载后需**重启 DSH** 生效。
 
@@ -124,7 +124,7 @@ pwsh -NoProfile -File .\dsh-context-governance\packages\dsh-context-governance\i
 |---|---|---|
 | 窗口到 60% 提前压 | `packages/dsh-context-governance/src/policy.js:14` = `'compact.at': 0.60,` | A |
 | `armed` 默认为开 | `packages/dsh-context-governance/src/policy.js:16` = `'compact.early.armed': true,` | A |
-| `engines.dsh` 双区间 / 0.3.0+ 拒载 | `packages/dsh-context-governance/package.json` 的 `engines` 段（当前 HEAD `:50-53`，上界 `<0.3.0-0`） | A |
+| `engines.dsh` 三段区间（第三段 0.3.x 已声明、未在本机验证） | `packages/dsh-context-governance/package.json` 的 `engines` 段（当前 HEAD `:50-53`，第三段 `>=0.3.0-0 <0.4.0-0`）；`0.3.x 未在本机验证` | A |
 | Node `>=22.19.0` | `packages/dsh-context-governance/package.json` 的 `engines.node`（当前 HEAD `:51`） | A |
 | header 条目 8 行 / 整段 800 字符 | `packages/dsh-context-governance/src/memory/header.js:22-23`（`maxLines: 8` / `maxChars: 800`）；硬截断 `:128` | A |
 | 实测约 69 tokens | 历史实测快照：`analysis/req-20261025-11/T3-评测记录.md:29`（3 条、`totalChars=276`、`tokensInjected=69`）；算式 `src/memory/header.js:156` = `Math.ceil(text.length / 4)`（随条目内容变化，非固定值） | B |

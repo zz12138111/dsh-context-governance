@@ -22,17 +22,29 @@ export const REWRITE_BOUNDARIES = Object.freeze(['replace-span', 'append-checkpo
 export const PROTECTION_ROLES = Object.freeze(['enforcer', 'validator', 'observer', 'unknown']);
 
 /**
- * E1 实测过的组合。宿主按“同 rc 线区间”匹配，避免每次小版本升级就降级：
+ * **实测证据集**：只放本机真跑过的宿主组合。名字里的 `DEFAULT` 指“默认事实”，
+ * **不是**对外声明真源——对外承诺在 `package.json` 的 `engines.dsh`（由本数组 + `DECLARED_UNVERIFIED_HOST`
+ * 顺序拼接而成，见 `C1`）。把未验证组合塞进本数组＝把“声明”冒充“实测”，禁止。
+ *
+ * 宿主按“同 rc 线区间”匹配，避免每次小版本升级就降级：
  *   `>=0.2.1-rc.2 <0.2.2-0` → 接受 0.2.1-rc.2 及更高 rc、0.2.1 稳定版；
  *   `>=0.2.2-rc.3 <0.3.0-0` → 接受 0.2.2-rc.3 及更高 rc、0.2.2 稳定版；0.3.0 线挡住。
- *   （两项必须与 `package.json` `engines.dsh` 的 `join(' || ')` 字面一致；`satisfiesRange` 不支持 `||`，
- *   引擎串不得喂给它，区间判定只走本数组逐项 any-match。）
+ *   （`satisfiesRange` 不支持 `||`，引擎串不得喂给它，区间判定只走本数组逐项 any-match。）
  * context-zip 仍按已知版本枚举；`unknown` 只告警、不降级（引擎标记已能识别）。
  */
 export const DEFAULT_MATRIX = Object.freeze({
   host: Object.freeze(['>=0.2.1-rc.2 <0.2.2-0', '>=0.2.2-rc.3 <0.3.0-0']),
   contextZip: Object.freeze(['0.1.10']),
 });
+
+/**
+ * 已声明、未在本机验证的宿主线（1.1.2，用户 2026-12-12 裁 B：扩声明但标注未验证）。
+ * 只进 `engines.dsh`（安装门槛），**不进 `DEFAULT_MATRIX.host`**（实测证据集）：
+ * 0.3.x 在运行时仍被判 `host-version-out-of-matrix`（severity=error）→ `observe-only`，不得写成“已适配”。
+ * 验证完成时：把该区间移入 `DEFAULT_MATRIX.host`、删掉本常量、把 `C1` 的 `host.length` 2→3——同一提交，diff 可见。
+ */
+export const DECLARED_UNVERIFIED_HOST = '>=0.3.0-0 <0.4.0-0';
+
 
 export function parseSemver(value) {
   const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(String(value ?? '').trim());

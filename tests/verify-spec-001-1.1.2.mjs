@@ -1,33 +1,33 @@
 #!/usr/bin/env node
 /**
  * verify-spec-001-1.1.2.mjs —— 把 specs/001-1.1.2-deferred-items/spec.md 的 Success Criteria
- * 落成"会红"的可执行断言。
+ * 落成"会红"的可执行断言（1.1.2 口径：npm=C 非分发；engines=B 已声明未验证）。
  *
  * 用法：
- *   node tests/verify-spec-001-1.1.2.mjs                 # 用 dist\ 的默认产物
- *   node tests/verify-spec-001-1.1.2.mjs --zip=<path>    # 指定 zip（否证演示用）
- *   node tests/verify-spec-001-1.1.2.mjs --tgz=<path>    # 指定 tarball（否证演示用）
+ *   node tests/verify-spec-001-1.1.2.mjs
  *
- * 输出：每条 SC 一行 `SC-00x: PASS|FAIL|BLOCKED(<原因>)`，随后缩进给出读数；
- *       末三行 `SUMMARY: PASS=n FAIL=n BLOCKED=n`、`RESULT: PASS|FAIL`、`EXIT: <n> (<含义>)`。
+ * 输出：每条 SC 一行 `SC-00x: PASS|FAIL|BLOCKED(原因)|NOT_APPLICABLE(原因)`，随后缩进给读数；
+ *       末三行 `SUMMARY: PASS=n FAIL=n BLOCKED=n NA=n`、`RESULT: PASS|FAIL`、`EXIT: <n> (<含义>)`。
  *
  * ## 退出码（三态，避免"跑了但没跑全"与"全跑通"混用同一个 0）
- *   0 = 所有 SC 均 PASS（无 FAIL、无 BLOCKED）
- *   1 = 存在 FAIL（有 FAIL 时优先返回 1，不论是否同时有 BLOCKED）
- *   2 = 无 FAIL 但有 BLOCKED（"跑了但没跑全"：网络/环境条件不具备）
+ *   0 = 所有可判 SC 均 PASS（无 FAIL、无 BLOCKED；NA 不参与）
+ *   1 = 存在 FAIL（优先于 BLOCKED）
+ *   2 = 无 FAIL 但有 BLOCKED（网络/环境条件不具备）
  *
- * 设计原则：能本地机器验的必须真验（SC-004 / SC-002 全部、SC-001 本地半、SC-003 本地半）；
- * 需要网络或 0.3.x 宿主的半段标 BLOCKED 并保留检查形状，不伪装成 PASS。
+ * 1.1.2 判定语义：
+ *   SC-001 = npm 决策 C 的记录可查（三处文本）；registry 状态需网络 → BLOCKED(network)。
+ *   SC-002 = NOT_APPLICABLE（C 决策排除了 A「补发 1.1.1」分支，无对账执行项）。
+ *   SC-003 = `engines.dsh` 含 0.3.x 第三段 **且** 三处逐字「0.3.x 未在本机验证」**且** 无「已适配 0.3.x」——本地全机器验。
+ *   SC-004 = 1.1.1 的 tag 对象 / peeled / 产物 digest / 字节数与收口记录逐项相等（不可变）。
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// ── 期望值（来自 tests\probe-1.1.2\collect\FACTS.md 的实测；改动即红）────────────
+// ── 期望值（1.1.1 收口读数；改动即红）────────────────────────────────────────
 const EXPECT = Object.freeze({
   TAG_OBJECT: 'd6c0a8e2cb7490073a6ee085a7d7a054faa5bf80',
   TAG_PEELED: '266723f6c5a6398c953a57303d7a89d220ca959f',
@@ -35,24 +35,24 @@ const EXPECT = Object.freeze({
   ZIP_SHA256: 'EB11FC51B051B4F7D9702AF7440B83BAFDC51468ED0F90DDCC517DE8E7F5BB9F',
   TGZ_BYTES: 262578,
   TGZ_SHA256: 'F1EE4D3F681BBE9BCE216D84AD83A8394B6BFC15C07ABE4C9E9FA9EEDD0CEB2F',
-  ENTRIES: 50,
-  PKG_NAME: 'dsh-context-governance',
-  PKG_VERSION: '1.1.1',
-  ENGINES_DSH: '>=0.2.1-rc.2 <0.2.2-0 || >=0.2.2-rc.3 <0.3.0-0',
 });
+
+// 1.1.2 的 engines 形态：前两段=实测证据集，第三段=已声明未验证。
+const ENGINE_1 = '>=0.2.1-rc.2 <0.2.2-0';
+const ENGINE_2 = '>=0.2.2-rc.3 <0.3.0-0';
+const DECLARED_UNVERIFIED = '>=0.3.0-0 <0.4.0-0';
+const UNVERIFIED_PHRASE = '0.3.x 未在本机验证';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
 const SPEC = path.join(ROOT, 'specs', '001-1.1.2-deferred-items', 'spec.md');
+const RELEASE_NOTES = path.join(ROOT, 'docs', '1.1.2-发布说明-草稿.md');
+const ACCEPTANCE = path.join(ROOT, 'TASKS', 'REQ-20261212-01-1.1.2-验收单.md');
 const TAG = 'v1.1.1';
 const PKG_PATH = 'packages/dsh-context-governance/package.json';
 
-const arg = (name) => {
-  const hit = process.argv.find((v) => v.startsWith(`--${name}=`));
-  return hit === undefined ? null : hit.slice(name.length + 3);
-};
-const ZIP = path.resolve(arg('zip') ?? path.join(ROOT, 'dist', 'dsh-context-governance-1.1.1.zip'));
-const TGZ = path.resolve(arg('tgz') ?? path.join(ROOT, 'dist', 'dsh-context-governance-1.1.1.tgz'));
+const ZIP = path.resolve(ROOT, 'dist', 'dsh-context-governance-1.1.1.zip');
+const TGZ = path.resolve(ROOT, 'dist', 'dsh-context-governance-1.1.1.tgz');
 
 const results = [];
 const record = (id, status, lines = []) => results.push({ id, status, lines });
@@ -68,61 +68,10 @@ const gitOk = (...args) => {
     return { ok: false, out: '' };
   }
 };
-
-/** 解包：zip 用 bsdtar（libarchive 支持 zip）；失败回退 pwsh 的 Expand-Archive；tgz 用 tar。 */
-function extract(archive, dest) {
-  try {
-    execFileSync('tar', ['-xf', archive, '-C', dest], { stdio: 'pipe' });
-  } catch (err) {
-    if (archive.toLowerCase().endsWith('.zip')) {
-      execFileSync(
-        'pwsh',
-        ['-NoProfile', '-Command', `Expand-Archive -LiteralPath '${archive}' -DestinationPath '${dest}' -Force`],
-        { stdio: 'pipe' },
-      );
-    } else {
-      throw err;
-    }
-  }
-}
-
-/** 收集目录下所有普通文件的 相对posix路径 → SHA256。 */
-function walkFiles(dir) {
-  const out = new Map();
-  const rec = (cur, rel) => {
-    for (const entry of readdirSync(cur, { withFileTypes: true })) {
-      const abs = path.join(cur, entry.name);
-      const next = rel === '' ? entry.name : `${rel}/${entry.name}`;
-      if (entry.isDirectory()) rec(abs, next);
-      else if (entry.isFile()) out.set(next, sha256(abs));
-    }
-  };
-  rec(dir, '');
-  return out;
-}
-
-/** 去掉第一层目录前缀（zip 的 `dsh-context-governance/`、tgz 的 `package/`）。 */
-function stripSingleTopDir(map) {
-  const tops = new Set([...map.keys()].map((k) => k.split('/')[0]));
-  if (tops.size !== 1) return { map, top: null };
-  const [top] = [...tops];
-  const stripped = new Map();
-  for (const [k, v] of map) {
-    if (k === top) continue;
-    stripped.set(k.slice(top.length + 1), v);
-  }
-  return { map: stripped, top };
-}
-
-function diffMaps(a, b) {
-  const onlyA = [...a.keys()].filter((k) => !b.has(k));
-  const onlyB = [...b.keys()].filter((k) => !a.has(k));
-  const differ = [...a.keys()].filter((k) => b.has(k) && a.get(k) !== b.get(k));
-  return { onlyA, onlyB, differ };
-}
+const readIfExists = (file) => (existsSync(file) ? readFileSync(file, 'utf8') : null);
 
 // ── SC-004：1.1.1 的 tag 对象 / peeled / 产物 digest / 字节数 与收口记录逐项相等 ──
-function checkSc004(zipFile, tgzFile) {
+function checkSc004() {
   const lines = [];
   let fail = 0;
   const tagType = gitOk('cat-file', '-t', TAG);
@@ -138,8 +87,8 @@ function checkSc004(zipFile, tgzFile) {
   if (!peeled.ok || peeled.out !== EXPECT.TAG_PEELED) fail++;
 
   for (const [label, file, wantBytes, wantSha] of [
-    ['zip', zipFile, EXPECT.ZIP_BYTES, EXPECT.ZIP_SHA256],
-    ['tgz', tgzFile, EXPECT.TGZ_BYTES, EXPECT.TGZ_SHA256],
+    ['zip', ZIP, EXPECT.ZIP_BYTES, EXPECT.ZIP_SHA256],
+    ['tgz', TGZ, EXPECT.TGZ_BYTES, EXPECT.TGZ_SHA256],
   ]) {
     if (!existsSync(file)) {
       lines.push(`${label}: 文件不存在 → ${file}`);
@@ -148,154 +97,99 @@ function checkSc004(zipFile, tgzFile) {
     }
     const gotBytes = byteSize(file);
     const gotSha = sha256(file);
-    const okB = gotBytes === wantBytes;
-    const okS = gotSha === wantSha;
+    const ok = gotBytes === wantBytes && gotSha === wantSha;
     lines.push(
       `${label}: ${gotBytes} B / ${gotSha.slice(0, 16)}… ` +
-        `（期望 ${wantBytes} B / ${wantSha.slice(0, 16)}…）${okB && okS ? '✓' : '✗'}`,
+        `（期望 ${wantBytes} B / ${wantSha.slice(0, 16)}…）${ok ? '✓' : '✗'}`,
     );
-    if (!okB || !okS) fail++;
+    if (!ok) fail++;
   }
   record('SC-004', fail === 0 ? 'PASS' : 'FAIL', lines);
 }
 
-// ── SC-002：tarball ↔ zip 逐文件对账（本地，不访问 registry）────────────────────
-function checkSc002(zipFile, tgzFile) {
+// ── SC-001：npm 决策 C 的记录可查（三处文本）；registry 需网络 → BLOCKED ────────
+function checkSc001() {
   const lines = [];
-  if (!existsSync(zipFile) || !existsSync(tgzFile)) {
-    record('SC-002', 'FAIL', [`产物缺失: zip=${existsSync(zipFile)} tgz=${existsSync(tgzFile)}`]);
-    return;
-  }
-  const tmp = mkdtempSync(path.join(tmpdir(), 'sc002-'));
-  try {
-    const zipDir = path.join(tmp, 'zip');
-    const tgzDir = path.join(tmp, 'tgz');
-    mkdirSync(zipDir, { recursive: true });
-    mkdirSync(tgzDir, { recursive: true });
-    extract(zipFile, zipDir);
-    extract(tgzFile, tgzDir);
-    const zipSet = stripSingleTopDir(walkFiles(zipDir));
-    const tgzSet = stripSingleTopDir(walkFiles(tgzDir));
-    const { onlyA, onlyB, differ } = diffMaps(zipSet.map, tgzSet.map);
-    lines.push(`zip 条目 ${zipSet.map.size}（顶层前缀 ${zipSet.top ?? '无'}）/ tgz 条目 ${tgzSet.map.size}（顶层前缀 ${tgzSet.top ?? '无'}）`);
-    lines.push(`onlyInZip=${onlyA.length} onlyInTgz=${onlyB.length} contentDiff=${differ.length}`);
-    const okEntries = zipSet.map.size === EXPECT.ENTRIES && tgzSet.map.size === EXPECT.ENTRIES;
-    lines.push(`条目数期望 ${EXPECT.ENTRIES}×2: ${okEntries ? '✓' : '✗'}`);
-    if (onlyA.length) lines.push(`  onlyInZip 示例: ${onlyA.slice(0, 5).join(', ')}`);
-    if (onlyB.length) lines.push(`  onlyInTgz 示例: ${onlyB.slice(0, 5).join(', ')}`);
-    if (differ.length) lines.push(`  contentDiff 示例: ${differ.slice(0, 5).join(', ')}`);
-    const ok = onlyA.length === 0 && onlyB.length === 0 && differ.length === 0 && okEntries;
-    record('SC-002', ok ? 'PASS' : 'FAIL', lines);
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-}
-
-// ── SC-001：npm 决策可查 + 包形态；registry 状态需网络 → BLOCKED(network) ────────
-function checkSc001(zipFile) {
-  const lines = [];
-  let fail = 0;
-
-  if (!existsSync(SPEC)) {
+  const spec = readIfExists(SPEC);
+  if (spec === null) {
     record('SC-001', 'FAIL', [`spec 不存在: ${SPEC}`]);
     return;
   }
-  const spec = readFileSync(SPEC, 'utf8');
-  const hasDecision = /补发\s*1\.1\.1/.test(spec);
-  const hasA5 = /50\s*\/\s*50/.test(spec);
-  lines.push(`spec 含「补发 1.1.1」决策记录: ${hasDecision ? '✓' : '✗'}；含 50/50 对账口径: ${hasA5 ? '✓' : '✗'}`);
-  if (!hasDecision || !hasA5) fail++;
-
-  const pkgAtTag = gitOk('show', `${TAG}:${PKG_PATH}`);
-  if (!pkgAtTag.ok) {
-    lines.push(`tag 树内 package.json 不可读（${TAG}）`);
-    fail++;
-  } else {
-    const pkg = JSON.parse(pkgAtTag.out);
-    const okName = pkg.name === EXPECT.PKG_NAME;
-    const okVer = pkg.version === EXPECT.PKG_VERSION;
-    const okPriv = pkg.private === undefined;
-    lines.push(`tag 树 package.json: name=${pkg.name} version=${pkg.version} private=${pkg.private === undefined ? '无' : pkg.private}`);
-    lines.push(`  期望 name/version/无 private: ${okName ? '✓' : '✗'} ${okVer ? '✓' : '✗'} ${okPriv ? '✓' : '✗'}`);
-    if (!okName || !okVer || !okPriv) fail++;
-  }
-
-  if (existsSync(zipFile)) {
-    const tmp = mkdtempSync(path.join(tmpdir(), 'sc001-'));
-    try {
-      extract(zipFile, tmp);
-      const extracted = stripSingleTopDir(walkFiles(tmp));
-      const packed = extracted.map;
-      const top = extracted.top;
-      const pkgEntry = [...packed.keys()].find((k) => k === 'package.json');
-      if (!pkgEntry) {
-        lines.push('发布件内无 package.json');
-        fail++;
-      } else {
-        // 键是"剥掉顶层前缀后"的相对路径；落在磁盘上时要补回那个顶层目录。
-        const pkgFile = top === null
-          ? path.join(tmp, ...pkgEntry.split('/'))
-          : path.join(tmp, top, ...pkgEntry.split('/'));
-        const pkg = JSON.parse(readFileSync(pkgFile, 'utf8'));
-        const okName = pkg.name === EXPECT.PKG_NAME;
-        const okVer = pkg.version === EXPECT.PKG_VERSION;
-        const okPriv = pkg.private === undefined;
-        lines.push(`发布件 package.json: name=${pkg.name} version=${pkg.version} private=${pkg.private === undefined ? '无' : pkg.private}`);
-        if (!okName || !okVer || !okPriv) fail++;
-      }
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
+  const docs = [
+    ['spec', SPEC, spec],
+    ['发布说明', RELEASE_NOTES, readIfExists(RELEASE_NOTES)],
+    ['验收单', ACCEPTANCE, readIfExists(ACCEPTANCE)],
+  ];
+  let fail = 0;
+  for (const [label, file, text] of docs) {
+    if (text === null) {
+      lines.push(`${label}: 文件不存在 → ${file}`);
+      fail++;
+      continue;
     }
+    const hasC = text.includes('非分发渠道');
+    lines.push(`${label}: 含「非分发渠道」${hasC ? '✓' : '✗'}`);
+    if (!hasC) fail++;
   }
-
   if (fail > 0) {
     record('SC-001', 'FAIL', lines);
     return;
   }
-  lines.push('registry 状态检查（未执行，需网络）: npm view dsh-context-governance@1.1.1 dist.tarball dist.integrity');
-  lines.push('→ 本地可验部分全部成立；registry 是否已发布属网络侧，标 BLOCKED 而不伪装 PASS');
+  lines.push('registry 状态（未执行，需网络）: npm view dsh-context-governance dist-tags');
+  lines.push('→ 本地可验部分成立；registry 未占用属网络侧，标 BLOCKED 而不伪装 PASS');
   record('SC-001', 'BLOCKED(network)', lines);
 }
 
-// ── SC-003：engines.dsh 声明与 0.3.x 验证状态一致；0.3.x 行为需宿主 → BLOCKED(env) ──
+// ── SC-002：A「补发 1.1.1」分支已被 C 排除 → NOT_APPLICABLE ─────────────────────
+function checkSc002() {
+  record('SC-002', 'NOT_APPLICABLE', [
+    'C 决策（npm 永久非分发）已排除 A「补发 1.1.1」分支；无 tarball↔zip 对账执行项。',
+    '原判据留档于 spec 的 FR-002 / SC-002（仅作未来改主意的参考，不进入本版验收）。',
+  ]);
+}
+
+// ── SC-003：engines 含 0.3.x **且** 三处逐字标注 **且** 无「已适配 0.3.x」──────
 function checkSc003() {
   const lines = [];
-  const now = gitOk('show', `HEAD:${PKG_PATH}`);
-  if (!now.ok) {
-    record('SC-003', 'FAIL', ['HEAD 树内 package.json 不可读']);
+  let fail = 0;
+
+  const pkgFile = path.join(ROOT, PKG_PATH);
+  const pkgRaw = readIfExists(pkgFile);
+  if (pkgRaw === null) {
+    record('SC-003', 'FAIL', [`package.json 不可读: ${pkgFile}`]);
     return;
   }
-  const pkg = JSON.parse(now.out);
-  const range = pkg?.engines?.dsh ?? '';
-  lines.push(`HEAD engines.dsh = ${JSON.stringify(range)}`);
-  if (range !== EXPECT.ENGINES_DSH) lines.push(`  与 1.1.1 收口记录不同（记录值 ${JSON.stringify(EXPECT.ENGINES_DSH)}）`);
+  const range = JSON.parse(pkgRaw)?.engines?.dsh ?? '';
+  lines.push(`工作树 package.json engines.dsh = ${JSON.stringify(range)}（${PKG_PATH}）`);
+  const expected = `${ENGINE_1} || ${ENGINE_2} || ${DECLARED_UNVERIFIED}`;
+  const okRange = range === expected;
+  lines.push(`  恒等式（前两段实测 + 第三段已声明未验证）: ${okRange ? '✓' : '✗'}（期望 ${JSON.stringify(expected)}）`);
+  if (!okRange) fail++;
 
-  const rejects03 = /<\s*0\.3\.0(?:-0)?/.test(range);
-  const spec = existsSync(SPEC) ? readFileSync(SPEC, 'utf8') : '';
-  // 只认"显式记录"（约定标记 `0.3.x 验证记录：` 或 DEC 记录行），
-  // 不把"待隔离验证通过后再扩"这类**条件句**误读成已验证。
-  const verified03 = /0\.3\.x\s*验证记录\s*[：:]/.test(spec) || /DEC-[0-9A-Za-z-]+[^\n]{0,80}0\.3\.x[^\n]{0,80}验证/.test(spec);
-  lines.push(`声明拒载 0.3.x: ${rejects03 ? '✓' : '✗'}；spec 有 0.3.x 验证记录: ${verified03 ? '✓' : '✗'}`);
-
-  let fail = 0;
-  if (!rejects03 && !verified03) {
-    lines.push('✗ 声明已允许 0.3.x，但 spec 无验证记录（FR-005：未完成隔离验证前不得扩区间）');
-    fail++;
+  for (const [label, file] of [
+    ['spec', SPEC],
+    ['发布说明', RELEASE_NOTES],
+    ['验收单', ACCEPTANCE],
+  ]) {
+    const text = readIfExists(file);
+    if (text === null) {
+      lines.push(`${label}: 文件不存在 → ${file}`);
+      fail++;
+      continue;
+    }
+    const hasPhrase = text.includes(UNVERIFIED_PHRASE);
+    const badClaim = text.includes('已适配 0.3.x');
+    lines.push(`${label}: 逐字「${UNVERIFIED_PHRASE}」${hasPhrase ? '✓' : '✗'}；含「已适配 0.3.x」${badClaim ? '✗' : '✓（无）'}`);
+    if (!hasPhrase || badClaim) fail++;
   }
-  if (rejects03 && verified03) {
-    lines.push('⚠ 已有 0.3.x 验证记录但声明仍拒载——不判错，但需记录为何不扩');
-  }
 
-  lines.push('0.3.x 宿主行为（安装结果与声明逐字一致）: 需 0.3.x 隔离环境，当前宿主 0.2.2-rc.5');
-  lines.push('→ 本地前置断言通过则标 BLOCKED(env)，不伪装 PASS');
-  record('SC-003', fail === 0 ? 'BLOCKED(env)' : 'FAIL', lines);
+  lines.push('0.3.x 运行行为（observe-only）由单测钉住：test/compress-adapters.test.mjs 的「0.3.x … observe-only」用例');
+  record('SC-003', fail === 0 ? 'PASS' : 'FAIL', lines);
 }
 
 // ── main ────────────────────────────────────────────────────────────────────
-console.log('verify-spec-001-1.1.2 · Success Criteria 断言');
+console.log('verify-spec-001-1.1.2 · Success Criteria 断言（1.1.2 口径）');
 console.log(`root: ${ROOT}`);
-console.log(`zip : ${ZIP}`);
-console.log(`tgz : ${TGZ}`);
 console.log('');
 
 // 任一检查抛错时必须**保留已算出的结论**，并把异常降级为该条 FAIL 的文字说明；
@@ -310,27 +204,28 @@ const safe = (id, fn) => {
   }
 };
 
-safe('SC-004', () => checkSc004(ZIP, TGZ));
-safe('SC-002', () => checkSc002(ZIP, TGZ));
-safe('SC-001', () => checkSc001(ZIP));
-safe('SC-003', () => checkSc003());
+safe('SC-004', checkSc004);
+safe('SC-001', checkSc001);
+safe('SC-002', checkSc002);
+safe('SC-003', checkSc003);
 
 for (const { id, status, lines } of results) {
   console.log(`${id}: ${status}`);
   for (const line of lines) console.log(`  - ${line}`);
 }
 
-const count = (s) => results.filter((r) => r.status === s).length;
-const pass = count('PASS');
-const fail = count('FAIL');
-const blocked = results.filter((r) => r.status.startsWith('BLOCKED')).length;
+const count = (predicate) => results.filter(predicate).length;
+const pass = count((r) => r.status === 'PASS');
+const fail = count((r) => r.status === 'FAIL');
+const blocked = count((r) => r.status.startsWith('BLOCKED'));
+const na = count((r) => r.status === 'NOT_APPLICABLE');
 console.log('');
-console.log(`SUMMARY: PASS=${pass} FAIL=${fail} BLOCKED=${blocked}`);
+console.log(`SUMMARY: PASS=${pass} FAIL=${fail} BLOCKED=${blocked} NA=${na}`);
 console.log(`RESULT: ${fail === 0 ? 'PASS' : 'FAIL'}`);
 const exitCode = fail > 0 ? 1 : blocked > 0 ? 2 : 0;
 const exitWhy =
   exitCode === 1 ? `${fail} FAIL, ${blocked} BLOCKED`
   : exitCode === 2 ? `no FAIL, ${blocked} BLOCKED`
-  : 'all SC PASS';
+  : 'all applicable SC PASS';
 console.log(`EXIT: ${exitCode} (${exitWhy})`);
 process.exit(exitCode);

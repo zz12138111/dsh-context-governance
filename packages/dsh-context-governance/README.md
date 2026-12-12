@@ -5,7 +5,7 @@
 > 版本：**以 `package.json` 为唯一来源**（启动行/审计里的 version 由运行时读取）；下一行是**最近一次已发布**的快照，不随代码自动更新。
 > 当前已发布：**v1.1.0**（2026-11-15，tag `v1.1.0`；包面锚 `52e5fe8`，49 文件 / 282,986 B / SHA256 `A3AAD8CD…F9846`）。**全量测试以最新报告为准**；**新会话 header 默认开启**（`/cg header off` 或配置 `memoryHeader.enabled=false` 可关）。
 > 安装（约 30 秒）：本包目录内 `install.ps1`（仓库内 `packages/dsh-context-governance/install.ps1`；幂等；`-Uninstall` 卸载；`-PluginDir` 支持解压包）。**自 1.1.1 起该脚本纳入发布面**（`package.json` 的 `files` 已含），**1.1.0 及更早的 Release zip 不含它**；拿到不含脚本的旧包时，从仓库下载 `packages/dsh-context-governance/install.ps1` 后运行 `pwsh -File install.ps1 -PluginDir <解压目录>`；或按 Runbook 手动安装。
-> **宿主兼容边界**（1.1.0 起双区间，与 `DEFAULT_MATRIX.host` 字面一致）：`engines.dsh = ">=0.2.1-rc.2 <0.2.2-0 || >=0.2.2-rc.3 <0.3.0-0"`。0.2.1 线**实测到 0.2.1-rc.3**；0.2.2 线以 **`0.2.2-rc.3` 为下界**声明、由宿主升级窗口验证（见 `docs/1.1.0-发布说明-草稿.md`）；0.3.0+ 仍拒载。
+> **宿主兼容边界**（1.1.0 起双区间；1.1.2 起第三段为已声明未验证）：`engines.dsh = ">=0.2.1-rc.2 <0.2.2-0 || >=0.2.2-rc.3 <0.3.0-0 || >=0.3.0-0 <0.4.0-0"`。前两段与 `DEFAULT_MATRIX.host`（**实测证据集**）字面一致；第三段 **`0.3.x 未在本机验证`**（不写「已适配」）——0.3.x 运行时按 `observe-only` 降级。0.2.1 线**实测到 0.2.1-rc.3**；0.2.2 线以 **`0.2.2-rc.3` 为下界**声明、由宿主升级窗口验证（见 `docs/1.1.0-发布说明-草稿.md`）。
 > **设置页 / 输入框入口（1.1.0 D2）**：输入框下方统计行新增「压 65%」chip；点开气泡后**打开即聚焦并全选**、大号当前生效值 + 来源层/生命周期/写入层三行、数字输入（`%` 单位，自动清洗全角/空格/百分号）、失焦或保存才校验、成功显示「已保存」、可「恢复默认」（值来自快照 `defaultAt`，不写死）；Esc/点外部/再点 chip 关闭并重置；深/浅色用变量+fallback。设置页保留同一套字段。
 
 ## 适用范围（用户速览）
@@ -259,7 +259,7 @@ node --test "test/*.test.mjs"
 | 已发布 `v1.1.0` / 包面锚 `52e5fe8` / 49 文件 / 282,986 B / SHA256 | `git cat-file -p v1.1.0` → 对象 `341f0f7` → commit `624db37`；`(tar -tf dist\dsh-context-governance-1.1.0-rc.19.zip \| Measure-Object).Count` → `49`；`(Get-Item …).Length` → `282986`；`(Get-FileHash … -Algorithm SHA256).Hash` → `A3AAD8CD…C02F9846` | A |
 | `install.ps1` 三步（备份 / `file:` 依赖 + bundles / junction） | `install.ps1:585`、`:459`+`:596`、`:601-618`、`:578` | A |
 | 1.1.0 及更早的 Release zip **不含** `install.ps1`（49 项）；1.1.1 起 `files` 白名单纳入该脚本，**两产物 50 条目待出包后实测** | `package.json` 的 `files` 段（当前 HEAD `:32-38`，含 `install.ps1`）；1.1.0 rc.19 zip 49 条目无该脚本（`tar -tf` 可数）；1.1.1 实测 50/含脚本后再升 A | B |
-| `engines.dsh` 双区间、0.3.0+ 拒载 | `package.json` 的 `engines` 段（当前 HEAD `:50-53`） | A |
+| `engines.dsh` 三段区间（第三段 0.3.x 已声明、未在本机验证） | `package.json` 的 `engines` 段（当前 HEAD `:50-53`，第三段 `>=0.3.0-0 <0.4.0-0`）；`0.3.x 未在本机验证` | A |
 | 摘要条目 8 行 / 整段 800 字符 | `src/memory/header.js:22-23`；整段硬截断 `:128` | A |
 | 历史实测约 69 tokens | `analysis/req-20261025-11/T3-评测记录.md:29`（3 条 / 276 字符）；算式 `src/memory/header.js:156` | B |
 | 默认 60% 提前压 | `src/policy.js:14` = `'compact.at': 0.60,` | A |

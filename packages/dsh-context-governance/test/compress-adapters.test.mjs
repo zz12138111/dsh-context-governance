@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   ADAPTER_KINDS,
   AdapterContractError,
+  DECLARED_UNVERIFIED_HOST,
   DEFAULT_MATRIX,
   applySummaryObservation,
   classifySummaryText,
@@ -18,7 +19,7 @@ import {
   validateAdapter,
 } from '../src/compress/adapters.js';
 import { FIVE_SECTION_SUMMARY, FREE_FORM_SUMMARY } from './compress-helpers.mjs';
-import { detectConflicts } from '../src/compress/selection.js';
+import { detectConflicts, selectMode } from '../src/compress/selection.js';
 
 class BasicCompactionEngine {
   compactNow() {}
@@ -112,11 +113,16 @@ test('宿主矩阵按双区间：0.2.1 线与 0.2.2-rc.3 线通过；0.2.2-rc.1/
   }
 });
 
-test('C1 区间单一真源：engines.dsh === DEFAULT_MATRIX.host.join(" || ")（字面相等，不喂 satisfiesRange）', async () => {
+test('C1 区间单一真源：engines.dsh === [...DEFAULT_MATRIX.host, DECLARED_UNVERIFIED_HOST].join(" || ")（恒等式，不喂 satisfiesRange）', async () => {
   const { readFile } = await import('node:fs/promises');
   const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.engines.dsh, DEFAULT_MATRIX.host.join(' || '));
+  // 恒等式（逐段拼接、顺序固定）：不是"包含"，否则多登记一段也会绿。
+  assert.equal(manifest.engines.dsh, [...DEFAULT_MATRIX.host, DECLARED_UNVERIFIED_HOST].join(' || '));
+  // 实测证据集的长度是"强制提交点"：0.3.x 验证完成时才允许 2→3（并删 DECLARED），diff 可见。
   assert.equal(DEFAULT_MATRIX.host.length, 2);
+  // 两源语义不相交：DECLARED 不得出现在实测证据集里。
+  // 防"验证完成把 0.3.x 加进 host 却忘删 DECLARED"→ engines 出现重复段、C1 仍绿而文档仍说未验证（把已验证当未验证）。
+  assert.equal(DEFAULT_MATRIX.host.includes(DECLARED_UNVERIFIED_HOST), false);
   // 引擎串含 `||`，不得喂给 satisfiesRange（其不支持 `||`，会恒 false）。
   assert.equal(satisfiesRange('0.2.2-rc.3', manifest.engines.dsh), false);
   assert.equal(satisfiesRange('0.2.2-rc.3', DEFAULT_MATRIX.host[1]), true);
@@ -124,6 +130,22 @@ test('C1 区间单一真源：engines.dsh === DEFAULT_MATRIX.host.join(" || ")�
   // 与 `npm view` 保证。此处只校验 SemVer 形态，避免每次升版触发机械改断言（需求 2026-12-10 裁 B）。
   // 断言锚定两端、不接受前导 `v`：`package.json` 的 `version` 历来无 `v` 前缀（`v` 只出现在 tag 名上）。
   assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
+});
+
+test('0.3.x：engines 已声明但运行时仍出矩阵 → host-version fail → observe-only（不是 full，不得写"已适配"）', () => {
+  const adapter = runSelfCheck({
+    adapter: detectAdapter({ compaction: new ContextZipEngine(), hostVersion: '0.3.2', backendVersion: '0.1.10' }),
+    eventApi: true,
+    matrix: DEFAULT_MATRIX,
+  });
+  assert.equal(adapter.matrix.host, 'out');
+  assert.equal(adapter.selfCheck.state, 'fail');
+  const conflicts = detectConflicts({ adapter });
+  assert.ok(
+    conflicts.some((conflict) => conflict.code === 'host-version-out-of-matrix' && conflict.severity === 'error'),
+    '0.3.x 必须出 host-version-out-of-matrix(error)',
+  );
+  assert.equal(selectMode({ adapter, eventApi: true }).mode, 'observe-only');
 });
 
 test('context-zip backend=unknown：只告警，不把自检判死', () => {
