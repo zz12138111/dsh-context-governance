@@ -59,7 +59,7 @@ test('0.2.2 接线：armed=false 时静默（不审计、不取服务、不调�
   assert.equal(engine.calls, 0);
 });
 
-test('0.2.2 接线：armed=true + 压力在位 → early-decision + early-forced（带 protection/failures/reinjected）', async () => {
+test('0.2.2 接线：armed=true + 压力在位 → early-decision + early-forced（带 protection/failures，不再带 reinjected）', async () => {
   const guard = makeGuard({
     lastReport: { compactionId: 'old', sessionId: 's1', compaction: 'skipped', protection: 'ok', failures: [], reinjected: null },
   });
@@ -82,7 +82,7 @@ test('0.2.2 接线：armed=true + 压力在位 → early-decision + early-forced
   assert.equal(forced.compactionId, 'new');
   assert.equal(forced.protection, 'failed');
   assert.deepEqual(forced.failures, ['latest-user-message']);
-  assert.equal(forced.reinjected, true);
+  assert.equal('reinjected' in forced, false, '1.1.2 零自动回注：early 审计不再写 reinjected');
   assert.equal(forced.delayMs, EARLY_DELAY_MS);
   assert.equal(wiring.getLast().event, 'early-forced');
   assert.equal(wiring.getLast().accepted, true);
@@ -384,7 +384,7 @@ test('0.2.2 接线：accepted 但无新报告 → compaction=unknown（B-2）、
   assert.equal(forced.compactionId, null, '不得抄 prevReport 的 old id');
   assert.equal(forced.protection, null, '没有新报告时必须写未知 null，不得写 ok');
   assert.deepEqual(forced.failures, []);
-  assert.equal(forced.reinjected, null);
+  assert.equal('reinjected' in forced, false);
 });
 
 test('0.2.2 接线：busy → early-aborted；其他失败 → early-failed', async () => {
@@ -401,7 +401,7 @@ test('0.2.2 接线：busy → early-aborted；其他失败 → early-failed', as
   assert.equal(aborted.compaction, 'failed', '不得抄上一轮的 committed');
   assert.equal(aborted.protection, null, '失败路径 protection 必须 null');
   assert.deepEqual(aborted.failures, []);
-  assert.equal(aborted.reinjected, null);
+  assert.equal('reinjected' in aborted, false);
 
   const failEngine = makeEngine('fail');
   const audit2 = makeAudit();
@@ -413,7 +413,7 @@ test('0.2.2 接线：busy → early-aborted；其他失败 → early-failed', as
   assert.equal(failed.compaction, 'failed');
   assert.equal(failed.protection, null);
   assert.deepEqual(failed.failures, []);
-  assert.equal(failed.reinjected, null);
+  assert.equal('reinjected' in failed, false);
 });
 
 test('0.2.2 接线：低于 at → early-skipped(below-threshold)，不调用', async () => {
@@ -525,7 +525,7 @@ test('S1.3 回填：超窗 unknown 登记，报告晚到追加 early-forced-reco
   // protection=failed 仍如实回填 failures，但不作闭合条件（需求收紧④）。
   assert.equal(reconciled[0].protection, 'failed');
   assert.deepEqual(reconciled[0].failures, ['rollback-point']);
-  assert.equal(reconciled[0].reinjected, true);
+  assert.equal('reinjected' in reconciled[0], false, '迟到回填也不写 reinjected');
   assert.equal(reconciled[0].reconcileDelayMs, 87573);
   assert.equal(reconciled[0].source, 'late-report');
   // 主记录不重写：early-forced 仍是 unknown（守 R-AUDIT）。

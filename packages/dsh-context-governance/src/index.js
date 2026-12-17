@@ -68,12 +68,16 @@ export const Config = Schema === null ? undefined : Schema.object({
     at: Schema.number().min(0).max(1).step(0.01).volatile()
       .description('压缩触发比例（0–1）。设置页按 0–100 百分比输入，内部 /100；下限 0.20，<0.30 需 lowThresholdAck。'),
   }).description('策略。设置页只开放 compact.at；其余键仍由 profile patch / 项目策略文件配置。'),
+  // 1.1.2：以下两键已废弃、无效果；显式声明以兼容旧 profile 的 patch 配置（仍可加载，不产生回注/重建）。
+  reinjection: Schema.object({
+    maxFailures: Schema.number().description('已废弃（1.1.2 起无效果）：旧回注失败阈值，仅为旧配置兼容保留。'),
+  }).description('已废弃：压缩后自动回注已取消，本配置无效果。'),
   protection: Schema.object({
     rebuild: Schema.object({
       enabled: Schema.boolean().default(true)
-        .description('压缩后保护面重建开关（D-MGMT-021 回滚用）。改后需重启生效；默认 true。'),
-    }).description('保护面重建。'),
-  }).description('保护面重建（非设置页项）。'),
+        .description('已废弃（1.1.2 起无效果）：旧保护面重建开关，仅为旧配置兼容保留。'),
+    }).description('已废弃的保护面重建配置。'),
+  }).description('已废弃：保护面重建已删除，本配置无效果。'),
 });
 
 /**
@@ -99,7 +103,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   audit: Object.freeze({
     maxBytes: DEFAULT_AUDIT_MAX_BYTES,
   }),
-  /** T8-1：连续回注失败阈值（达到后暂停一个周期保护写；1–20 夹取）。 */
+  /** 已废弃（1.1.2 零自动回注）：仅为旧 profile 兼容接受，不参与任何逻辑。 */
   reinjection: Object.freeze({
     maxFailures: 3,
   }),
@@ -123,7 +127,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   diagnostics: Object.freeze({
     logFile: '',
   }),
-  /** D-MGMT-021 回滚开关：false 时跳过 surface 重建（含 user 分支），默认 true。 */
+  /** 已废弃（1.1.2 零自动回注/砍 rebuild）：仅为旧 profile 兼容接受，不参与任何逻辑。 */
   protection: Object.freeze({
     rebuild: Object.freeze({
       enabled: true,
@@ -247,6 +251,7 @@ export function resolveConfig(raw = {}) {
   }
   if (typeof config.onlyProject !== 'boolean') throw new MemoryStoreError('CONFIG', 'onlyProject must be a boolean');
   if (typeof config.captureTitle !== 'boolean') throw new MemoryStoreError('CONFIG', 'captureTitle must be a boolean');
+  // 已废弃的两组键仍由 schema/配置归一化接受（旧 profile 兼容），下面只保留形状校验；不传给 guard，不影响行为。
   if (config.reinjection === null || typeof config.reinjection !== 'object' || Array.isArray(config.reinjection)) {
     throw new MemoryStoreError('CONFIG', 'reinjection must be an object');
   }
@@ -255,7 +260,7 @@ export function resolveConfig(raw = {}) {
     throw new MemoryStoreError('CONFIG', 'reinjection.maxFailures must be an integer (clamped to [1, 20])');
   }
   reinjection.maxFailures = Math.min(Math.max(reinjection.maxFailures, 1), 20);
-  // D-MGMT-021 回滚开关（非 volatile：改 patch 后重启生效）。
+  // D-MGMT-021 旧回滚开关（已废弃，仅接受旧配置，不生效）。
   if (config.protection === null || typeof config.protection !== 'object' || Array.isArray(config.protection)) {
     throw new MemoryStoreError('CONFIG', 'protection must be an object');
   }
@@ -1199,10 +1204,10 @@ let policyState = buildPolicyState(mergePluginPolicy(config), {
       .some((fileName) => fs.existsSync(path.join(config.projectRoot, fileName)));
     const storeReadOnlyReason = store.status.readOnlyReason;
     if (storeReadOnlyReason !== null) {
-      // T6 只读降级：明确写原因；读与回注仍可用，压缩不被阻断。
+      // T6 只读降级：明确写原因；读仍可用，压缩不被阻断，不产生自动回注。
       ctx.logger?.warn?.(
         `[context-governance] memory read-only (${storeReadOnlyReason}); ` +
-        'memory writes and audit appends are suspended, reads and reinjection remain available',
+        'memory writes and audit appends are suspended; reads remain available and no automatic reinjection is performed',
       );
     }
 
@@ -1501,13 +1506,10 @@ let policyState = buildPolicyState(mergePluginPolicy(config), {
         auditBase: resources.store.rootDir,
         projectRoot: entry.root,
         onlyProject: config.onlyProject,
-        // 1.0 #1：观测/保护/回注与早压触发共用同一归域判定。
+        // 1.0 #1：观测/保护与早压触发共用同一归域判定（1.1.2 起无自动回注）。
         resolveScope: scopeOf,
         captureTitle: config.captureTitle,
         project: rootProject,
-        reinjection: { maxFailures: config.reinjection.maxFailures },
-        // D-MGMT-021 回滚开关：false 时整段 surface 重建跳过（改 patch 后重启生效）。
-        rebuildEnabled: config.protection?.rebuild?.enabled !== false,
         // C36 裁定 3：guard 在每个压缩 cycle 首次解析时写 policy-resolved（source/at）。
         resolvePolicy: (session) => {
           try {
@@ -2123,6 +2125,5 @@ export {
   MemoryStore,
   MemoryStoreError,
 };
-
 
 

@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  collectDelegatedSelfHealRules,
   expectedSurface,
-  rebuildProtectionSurface,
   shadowedSeqsOf,
   snapshotProtection,
   stripStructuredPayload,
@@ -86,7 +86,7 @@ test('P3 规则标题：source 为对象时按 kind 归并，标题精确为字�
   assert.equal(criterion.title.includes('[object Object]'), false);
 });
 
-test('用户 A：指令/目录不重建（宿主 pre-step 自愈），只重建 latestUser', () => {
+test('1.1.2 零自动回注：不重建 latest-user/规则、不 append，只输出规则委托分类；原 latest-user 判据不放宽', () => {
   const built = buildCompaction({
     before: healthyMessages(),
     summary: FIVE_SECTION_SUMMARY,
@@ -116,21 +116,29 @@ test('用户 A：指令/目录不重建（宿主 pre-step 自愈），只重建 
   assert.ok(shadowedSeqs.includes(13), 'latest user 必须在 shadow 区间');
   assert.ok(shadowedSeqs.includes(0) && shadowedSeqs.includes(1), 'rules 必须在 shadow 区间');
 
-  const rebuilt = rebuildProtectionSurface(live, snapshot, {
+  const delegatedResult = collectDelegatedSelfHealRules(snapshot, {
     shadowedSeqs,
     postSurfaceNodes: [...live.surface.nodes],
-    compactionId: built.compactionId,
   });
-  assert.notEqual(rebuilt.latestUser, null, 'latestUser 仍重建');
-  // 用户 A：system 与 user 形态的规则都不重建，全部委派宿主自愈。
-  assert.equal(rebuilt.rules.length, 0);
-  assert.equal(rebuilt.skipped.length, 0);
-  assert.equal(rebuilt.delegated.length, 2);
-  assert.deepEqual(rebuilt.delegated.map((item) => item.ruleSeq), [0, 1]);
-  assert.equal(rebuilt.delegated[0].reason, 'host-self-heal');
-  assert.equal(appended.filter((item) => item.type === 'system/message').length, 0, 'system/message 不得 append');
-  assert.equal(appended.filter((item) => item.type === 'user/message'
-    && item.data?.content?.[0]?.text === 'AGENTS.md rules').length, 0, '指令副本不得重建');
+  assert.deepEqual(Object.keys(delegatedResult), ['delegated']);
+  assert.equal(delegatedResult.latestUser, undefined);
+  assert.equal(delegatedResult.failures, undefined);
+  assert.equal(delegatedResult.delegated.length, 2);
+  assert.deepEqual(delegatedResult.delegated.map((item) => item.ruleSeq), [0, 1]);
+  assert.equal(delegatedResult.delegated[0].reason, 'host-self-heal');
+  assert.equal(appended.length, 0, '不重建 latestUser，也不 append 任何消息');
+
+  const withoutCoverage = verifyProtection({
+    snapshot,
+    summaryEvent: built.summaryEvent,
+    checkpointSeq: built.checkpointSeq,
+    postSurfaceNodes: [...live.surface.nodes],
+    adapterKind: built.source,
+    manual: true,
+    delegateRuleInjection: true,
+  });
+  assert.equal(withoutCoverage.checks.find((check) => check.name === 'latest-user-message').status, 'fail');
+  assert.equal(withoutCoverage.ok, false, '没有重建也没有 materialized 覆盖时，原判据仍 fail');
 
   const report = verifyProtection({
     snapshot,
@@ -140,15 +148,21 @@ test('用户 A：指令/目录不重建（宿主 pre-step 自愈），只重建 
     adapterKind: built.source,
     manual: true,
     delegateRuleInjection: true,
+    protectionCoverage: {
+      entries: [{ id: 'MEM-20261216-050', deduped: false, kind: 'latest-user' }],
+      materializedIds: ['MEM-20261216-050'],
+    },
   });
+  const latestCheck = report.checks.find((check) => check.name === 'latest-user-message');
+  assert.equal(latestCheck.status, 'pass');
+  assert.equal(latestCheck.coveredByProtection, 'MEM-20261216-050');
+  assert.match(latestCheck.detail, /materialized/);
+  assert.doesNotMatch(latestCheck.detail, /reinjected/);
   assert.equal(report.checks.find((check) => check.name === 'latest-user-message').status, 'pass');
   const ruleCheck = report.checks.find((check) => check.name === 'rule-injection');
   assert.equal(ruleCheck.status, 'skip', '规则交宿主自愈：skip 而非 fail');
   assert.equal(ruleCheck.reason, 'host-self-heal');
   assert.equal(report.ok, true);
-
-  const latest = bySeq.get(rebuilt.latestUser.seq);
-  assert.equal(latest.data.content[0].text, '最新一条用户消息：继续。');
 });
 
 

@@ -131,7 +131,7 @@ async function readRows(audit) {
   }
 }
 
-test('P3 G8：子会话保护 journal 只回注，不 materialize 成持久 topics', async () => {
+test('P3 G8：1.1.2 子会话保护 journal 不回注、不 materialize 成持久 topics', async () => {
   const f = await makeFixture(20, { isSubagent: true });
   try {
     f.guard.handleEvent(f.built.session, f.built.events.find((item) => item.type === 'compaction/start'));
@@ -148,7 +148,7 @@ test('P3 G8：子会话保护 journal 只回注，不 materialize 成持久 topi
     assert.equal(f.store.protectionPending, 0, '周期结束应清理临时 journal');
     const rows = await readRows(f.audit);
     assert.ok(rows.some((row) => row.event === 'protection-materialize-skipped' && row.reason === 'subagent'));
-    assert.ok(rows.some((row) => row.event === 'reinjection'));
+    assert.equal(rows.some((row) => row.event === 'reinjection'), false, '1.1.2 零自动回注');
     assert.ok(rows.some((row) => row.event === 'protection-write-skipped' && row.phase === 'subagent-cycle-end'));
     const topic = await fs.readFile(path.join(f.memoryRoot, 'topics', 'fact.md'), 'utf8').catch(() => '');
     assert.equal(topic.includes('session-p3-window'), false);
@@ -260,7 +260,10 @@ test('B2c：start 延迟超过阈值，journal 仍 pending；迟到 start 复用
     f.guard.handleEvent(f.built.session, f.built.events.find((item) => item.type === 'user/message' && item.data.source.kind === 'compact-checkpoint'));
     f.built.session.surface.nodes = f.built.postSurface;
     f.guard.handleEvent(f.built.session, f.built.events.find((item) => item.type === 'compaction/end'));
-    await wait(0);
+    // 1.1.2 end 收尾先登记 pending 并等保护物化完成；再送 after usage 才能补到 pendingCosts。
+    await wait(30);
+    await f.guard.flush();
+    await wait(5);
     // 没有 tokenMeter 时，end 后的首条 assistant usage 补齐 tokensAfter 并落 compaction-cost。
     f.guard.handleEvent(f.built.session, {
       type: 'assistant/message',

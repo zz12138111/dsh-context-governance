@@ -81,6 +81,8 @@ function runCycle(ctx, session, built) {
 
 async function flush() {
   for (let index = 0; index < 8; index += 1) await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  for (let index = 0; index < 4; index += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
 async function withStore(fn) {
@@ -148,6 +150,8 @@ test('0.1.15 原生形态：free-form → host-basic (inferred)，成本/审计�
     const session = liveSession(built);
     runCycle(ctx, session, built);
     await flush();
+    await guard.flush();
+    await flush();
 
     assert.equal(guard.status.adapter.kind, 'none', '实测 kind 仍是 none（推断不改 kind）');
     assert.equal(guard.status.adapter.inference.label, 'host-basic (inferred)');
@@ -184,6 +188,8 @@ test('0.1.15 五段式：five-section → context-zip (inferred)，功能统计�
     const session = liveSession(built);
     runCycle(ctx, session, built);
     await flush();
+    await guard.flush();
+    await flush();
 
     assert.equal(guard.status.adapter.inference.label, 'context-zip (inferred)');
     const audit = await readAudit(rootDir);
@@ -192,10 +198,11 @@ test('0.1.15 五段式：five-section → context-zip (inferred)，功能统计�
     assert.equal(cost.backendKind, 'context-zip');
     assert.equal(cost.backendLabel, 'context-zip (inferred)');
     assert.equal(cost.backendInferred, true);
-    // 功能面（保护/回注条数、mode）与形态无关
+    // 功能面（保护写入、mode、零自动回注）与形态无关
     assert.equal(guard.status.mode, 'event-level');
     assert.ok(audit.some((entry) => entry.event === 'protection-write'));
-    assert.ok(audit.some((entry) => entry.event === 'reinjection'));
+    assert.equal(audit.some((entry) => entry.event === 'reinjection'), false);
+    assert.equal(session.appended.length, 0);
   });
 });
 
@@ -205,6 +212,8 @@ test('0.1.15 混合：同组两种形态 → mixed (unverified)，不得标 infe
     const first = buildCompaction({ before: healthyMessages(), summary: FREE_FORM_SUMMARY, start: 2, end: 11 });
     const session = liveSession(first);
     runCycle(ctx, session, first);
+    await flush();
+    await guard.flush();
     await flush();
 
     const second = buildCompaction({
@@ -220,6 +229,8 @@ test('0.1.15 混合：同组两种形态 → mixed (unverified)，不得标 infe
     });
     session.surface.nodes = [...second.session.surface.nodes];
     runCycle(ctx, session, second);
+    await flush();
+    await guard.flush();
     await flush();
 
     assert.equal(guard.status.adapter.inference.kind, 'mixed');
@@ -298,6 +309,8 @@ test('0.1.17 实测 none 不折叠：无观察 → backend/backendKind/backendLa
     const session = liveSession(built);
     runCycle(ctx, session, built);
     await flush();
+    await guard.flush();
+    await flush();
     assert.equal(guard.status.adapter.inference.kind, 'unknown');
     const audit = await readAudit(rootDir);
     const cost = audit.find((entry) => entry.event === 'compaction-cost');
@@ -316,6 +329,8 @@ test('0.1.17 实测 unknown（未知 provider）不折叠成 none：backend/kind
     const built = buildCompaction({ before: healthyMessages(), summary: '', start: 2, end: 11 });
     const session = liveSession(built);
     runCycle(ctx, session, built);
+    await flush();
+    await guard.flush();
     await flush();
     const audit = await readAudit(rootDir);
     const cost = audit.find((entry) => entry.event === 'compaction-cost');

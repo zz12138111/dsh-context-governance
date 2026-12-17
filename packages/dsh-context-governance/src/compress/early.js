@@ -89,14 +89,14 @@ export class EarlyCompactor {
 
 /**
  * 0.2.2 升级判据（纯函数，供接线使用）：
- * - 只有 `compaction === 'failed'` 或 `reinjected === false` 才允许退避/关开关；
- * - `protection === 'failed'` **不升级**（保护项丢失但已回注时仍算可用）。
+ * 1.1.2 零自动回注：没有回注可失败，只有 `compaction === 'failed'` 才允许退避/关开关；
+ * `protection === 'failed'` 仍不升级。
  *
- * @param {{compaction?: 'committed'|'skipped'|'failed', protection?: 'ok'|'failed', reinjected?: boolean}} [input]
+ * @param {{compaction?: 'committed'|'skipped'|'failed', protection?: 'ok'|'failed'}} [input]
  * @returns {boolean}
  */
-export function shouldEscalateEarly({ compaction = 'committed', reinjected = true } = {}) {
-  return compaction === 'failed' || reinjected === false;
+export function shouldEscalateEarly({ compaction = 'committed' } = {}) {
+  return compaction === 'failed';
 }
 
 /**

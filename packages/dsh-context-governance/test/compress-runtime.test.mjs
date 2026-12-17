@@ -209,7 +209,7 @@ test('保护失败：报告 fail、写 warn，但不向宿主抛错', async () =
   assert.ok(ctx.logs.some(([level, message]) => level === 'warn' && String(message).includes('protection failed')));
 });
 
-test('0.2.2 保护失败：diagnostics 文件留一行（宿主 logger 之外的复核证据）', async () => {
+test('1.1.2 FR-010 保护失败：diagnostics 文件留固定子原因 detail（宿主 logger 之外的复核证据，不写正文）', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cg-diag-'));
   const file = path.join(dir, 'governance.log');
   const ctx = makeCtx(new BasicCompactionEngine());
@@ -222,7 +222,9 @@ test('0.2.2 保护失败：diagnostics 文件留一行（宿主 logger 之外的
   const line = text.split('\n').find((item) => item.includes('compaction protection failed'));
   assert.ok(line, 'diagnostics 文件必须有保护失败行');
   assert.match(line, /compaction protection failed \(\d+\): latest-user-message/);
-  assert.ok(line.length < 200, '只记 names，不写 detail/正文');
+  assert.match(line, /latest-user-message: latest user message seq \d+ was shadowed/, '必须落盘子原因 detail 以定位分支');
+  assert.equal(line.includes('最新一条用户消息'), false, 'detail 只含固定文案/seq，不写正文');
+  assert.equal(line.includes('继续。'), false);
   guard.stop();
   await fs.rm(dir, { recursive: true, force: true });
 });

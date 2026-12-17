@@ -118,6 +118,9 @@ async function readAudit(store) {
 
 async function flush() {
   for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  // 1.1.2 end 收尾等保护物化（内部有定时器/文件 IO）；给事件循环计时器机会再让微任务收尾。
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
 function sendUntilStart(ctx, session, events) {
@@ -284,6 +287,8 @@ test('T2′ 无 pruner：pruneCount=0 + tokensPruned=null；/cg status 显示 pr
     handler(session, built.events.find((item) => item.type === 'user/message' && item.data.source.kind === 'compact-checkpoint'));
     session.surface.nodes = [...built.postSurface];
     handler(session, built.events.find((item) => item.type === 'compaction/end'));
+    await flush();
+    await guard.flush().catch(() => {});
     await flush();
     const cost = (await readAudit(store)).entries.find((entry) => entry.event === 'compaction-cost');
     assert.ok(cost);

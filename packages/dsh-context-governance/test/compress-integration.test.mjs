@@ -51,6 +51,25 @@ function makeCtx(compaction, { withOn = true, laxCompaction = undefined, laxThro
   return ctx;
 }
 
+/** Poll audit to completion event instead of relying on a fixed wall-clock sleep. */
+async function waitForAuditEvent(auditFile, eventName, { timeoutMs = 5000, intervalMs = 5 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let events = [];
+  for (;;) {
+    try {
+      const text = await fs.readFile(auditFile, 'utf8');
+      events = text.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+      if (events.some((entry) => entry.event === eventName)) return events;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(intervalMs, remaining)));
+  }
+  assert.fail(`timed out after ${timeoutMs}ms waiting for audit event ${eventName}; saw=${events.map((entry) => entry.event).join(',') || '(none)'}`);
+}
+
 test('apply：注册工具 + 挂上压缩观察器 + dispose 释放记忆锁', async () => {
   const rootDir = await tempDir();
   const ctx = makeCtx(new BasicCompactionEngine());
@@ -107,7 +126,7 @@ test('0.1.13：batch 只有关键字、没有数字比例 → skip 且写 protec
     handler(built.session, built.events.find((item) => item.type === 'compaction/end'));
 
     const auditFile = path.join(rootDir, 'memory', 'governance', 'audit.jsonl');
-    const lines = (await fs.readFile(auditFile, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+    const lines = await waitForAuditEvent(auditFile, 'protection-skip');
     const skip = lines.find((entry) => entry.event === 'protection-skip');
     assert.ok(skip, 'protection-skip 审计缺失');
     assert.equal(skip.reason, 'no-ratio-in-user-messages');
@@ -115,7 +134,7 @@ test('0.1.13：batch 只有关键字、没有数字比例 → skip 且写 protec
     assert.equal(ctx.warnings.some((warning) => warning.includes('protection failed')), false);
   } finally {
     for (const dispose of ctx.disposers) await dispose();
-    // 回注 microtask 可能在 dispose 之后才落审计，重试删除以免 ENOTEMPTY 干扰断言。
+    // 收尾 microtask 可能仍在写审计，重试删除以免 ENOTEMPTY 干扰断言。
     await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
@@ -146,7 +165,7 @@ test('0.1.14：无批次语义的比例 → protection-skip(no-batch-semantics)�
     handler(built.session, built.events.find((item) => item.type === 'compaction/end'));
 
     const auditFile = path.join(rootDir, 'memory', 'governance', 'audit.jsonl');
-    const lines = (await fs.readFile(auditFile, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+    const lines = await waitForAuditEvent(auditFile, 'protection-skip');
     assert.equal(lines.some((entry) => entry.event === 'manual-compaction-loss'), false, 'skip 不得升级为旧 loss 事件');
     assert.equal(lines.some((entry) => entry.event === 'compaction-loss'), false, 'skip 不得升级为 compaction-loss');
     const skip = lines.find((entry) => entry.event === 'protection-skip');
@@ -343,4 +362,3 @@ test('diagnostics.logFile 不可写：只告警，不阻断装载', async () => 
     await fs.rm(rootDir, { recursive: true, force: true });
   }
 });
-

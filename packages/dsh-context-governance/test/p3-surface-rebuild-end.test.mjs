@@ -1,6 +1,6 @@
 /**
- * P3 修复回归（end-order）：compaction/end 在 verifyProtection 前重建
- * latest-user-message / rule-injection 的内容副本，报告不得再写这两项 loss。
+ * 1.1.2 end-order 回归：compaction/end 收尾先等保护物化、再做 verifyProtection；
+ * 已删除 latest-user 原话副本重建，零自动回注；materialized 覆盖判据保持原义。
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -47,7 +47,7 @@ const checkpointOf = (built) => built.events.find(
   (item) => item.type === 'user/message' && item.data.source?.kind === 'compact-checkpoint',
 );
 
-test('D-MGMT-021 end-order：latest/user 副本重建，system 形态 skip 并留痕', async () => {
+test('1.1.2 end-order：等物化后 verify，不重建 latest/user 副本、零 append/零 surface-rebuild/零 loss', async () => {
   const base = await tempDir('cg-p3-rebuild-end-');
   const store = await MemoryStore.open({ rootDir: path.join(base, 'memory'), project: 'test-project' });
   try {
@@ -82,7 +82,11 @@ test('D-MGMT-021 end-order：latest/user 副本重建，system 形态 skip 并�
     handler(session, checkpointOf(built));
     session.surface.nodes = [...built.postSurface];
     handler(session, eventOf(built, 'compaction/end'));
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    const deadline = Date.now() + 2000;
+    while (guard.status.lastReport === null && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await guard.flush().catch(() => {});
+    }
 
     const report = guard.status.lastReport;
     assert.ok(report);
@@ -92,14 +96,12 @@ test('D-MGMT-021 end-order：latest/user 副本重建，system 形态 skip 并�
     assert.equal(ruleCheck.reason, 'host-self-heal');
     assert.equal(report.ok, true);
 
-    // 只重建 latestUser：零 system/message append，且不再复制指令（AGENTS.md rules）。
+    const latestCheck = report.checks.find((item) => item.name === 'latest-user-message');
+    assert.ok(latestCheck.coveredByProtection, 'latest-user-message 由既有 materialized 覆盖判据 pass');
+    // 1.1.2：不重建任何原话/规则/系统副本，也不发任何 notice。
+    assert.equal(session.appended.length, 0);
     assert.equal(session.appended.filter((item) => item.type === 'system/message').length, 0);
-    const latestCopy = session.appended.find((item) => item.type === 'user/message'
-      && item.data?.content?.[0]?.text === '最新一条用户消息：继续。');
-    assert.ok(latestCopy, '必须 append latest-user 内容副本');
-    assert.equal(session.appended.filter((item) => item.type === 'user/message'
-      && item.data?.content?.[0]?.text === 'AGENTS.md rules').length, 0, '指令不再重建');
-    assert.ok(session.surface.nodes.includes(latestCopy.seq));
+    assert.equal(session.appended.some((item) => item.data?.source?.form === 'surface-rebuild'), false);
 
     // 用户 A 后不再产生 pending 三态：无 skip/resolved/loss。
     assert.equal(audits.filter((item) => item.event === 'surface-rebuild-skipped').length, 0);

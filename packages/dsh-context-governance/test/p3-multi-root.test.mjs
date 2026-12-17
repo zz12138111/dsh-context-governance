@@ -106,7 +106,7 @@ test('P3 两真实根：唯一 session/event 订阅；A/B 各自 protection/mate
     const sessionA = sessionFor(builtA, 'session-p3-a', path.join(rootA, 'src'));
     const sessionB = sessionFor(builtB, 'session-p3-b', rootB);
 
-    const sendCompaction = async (session, built) => {
+    const sendCompaction = async (session, built, root) => {
       for (const type of ['compaction/start', 'compaction/summary', 'user/message', 'compaction/end']) {
         const event = built.events.find((item) => item.type === type
           && (type !== 'user/message' || item.data?.source?.kind === 'compact-checkpoint'));
@@ -114,17 +114,17 @@ test('P3 两真实根：唯一 session/event 订阅；A/B 各自 protection/mate
         if (type === 'compaction/end') session.surface.nodes = built.postSurface;
         route(session, event);
       }
-      await wait(20);
+      await waitFor(async () => (await readAudit(root)).some((row) => row.event === 'protection-materialized'));
       route(session, { type: 'assistant/message', seq: 9000 + (session.id.endsWith('a') ? 1 : 2), data: { usage: { inputTokens: 7 } } });
       await wait(20);
     };
 
-    await sendCompaction(sessionA, builtA);
-    await sendCompaction(sessionB, builtB);
+    await sendCompaction(sessionA, builtA, rootA);
+    await sendCompaction(sessionB, builtB, rootB);
     // 固定 wait(30) 在调度抖动时会偶发红（B 缺 protection-materialized）：改为轮询到两根四类审计行齐，硬超时 2s。
     await waitFor(async () => {
       const [rowsA, rowsB] = await Promise.all([readAudit(rootA), readAudit(rootB)]);
-      const ready = (rows) => ['protection-write', 'protection-materialized', 'compaction-cost', 'reinjection']
+      const ready = (rows) => ['protection-write', 'protection-materialized', 'compaction-cost']
         .every((event) => rows.some((row) => row.event === event));
       return ready(rowsA) && ready(rowsB);
     });
@@ -135,7 +135,7 @@ test('P3 两真实根：唯一 session/event 订阅；A/B 各自 protection/mate
       assert.ok(rows.some((row) => row.event === 'protection-write'), `${label} 缺 protection-write`);
       assert.ok(rows.some((row) => row.event === 'protection-materialized'), `${label} 缺 protection-materialized`);
       assert.ok(rows.some((row) => row.event === 'compaction-cost'), `${label} 缺 compaction-cost`);
-      assert.ok(rows.some((row) => row.event === 'reinjection'), `${label} 缺 reinjection`);
+      assert.equal(rows.some((row) => row.event === 'reinjection'), false, `${label} 1.1.2 应零自动回注`);
     }
     assert.equal(auditA.some((row) => row.sessionId === 'session-p3-b' || row.compactionId === 'cmp-b'), false, 'A 审计不得出现 B');
     assert.equal(auditB.some((row) => row.sessionId === 'session-p3-a' || row.compactionId === 'cmp-a'), false, 'B 审计不得出现 A');

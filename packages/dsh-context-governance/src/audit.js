@@ -1,7 +1,7 @@
 /**
  * 审计日志（T4 起，T5 正式化）。
  *
- * - JSONL，**同步追加**：写保护条目失败/回注失败必须当场留痕，不能等异步落盘；
+ * - JSONL，**同步追加**：写保护条目失败/保护校验失败必须当场留痕，不能等异步落盘；
  * - **显式字段白名单**：只允许下表字段进入审计，未知字段直接丢弃；
  * - 只写元数据（时间、事件、session/cycle、计数/原因），不写消息正文、摘要正文、标题；
  * - 字符串字段做敏感形态检测，命中即替换为 `[redacted:<kind>]`；
@@ -106,7 +106,7 @@ export const AUDIT_FIELD_WHITELIST = Object.freeze({
   ids: 'id-array',
   /** C36 裁定 3：A2 淘汰涉及的会话 id 列表（便于核对是否清掉活跃会话）。 */
   sessionIds: 'id-array',
-  /** D-MGMT-023：同标题重复、只回注不落盘的条 id；以及可解析性对账的缺条 id。 */
+/** D-MGMT-023：同标题重复、不入库/不落盘的条 id；以及可解析性对账的缺条 id。 */
   dedupedIds: 'id-array',
   missingIds: 'id-array',
   requested: 'number',
@@ -294,7 +294,7 @@ export const AUDIT_EVENTS = Object.freeze([
   /** C36 ④：A2 持久会话层淘汰（TTL/上限）与装载失败（损坏/未知版本）。 */
   'a2-evicted',
   'a2-load-failed',
-  /** 保护口径：摘要未覆盖但已由保护条目（materialize+回注）覆盖——不判 unacceptable，留可见痕。 */
+/** 保护口径：摘要未覆盖但保护记录已 materialize——按现判据不判 unacceptable，留可见痕（G3：仅表记录已物化，不表上下文无损）。 */
   'protection-covered',
   /** C39：用户级基座不可得（无 profileContext.home 且无 USERPROFILE/HOME）——显式不写盘。 */
   'user-store-unavailable',
@@ -584,6 +584,5 @@ export function createRootAudit(identity, { maxBytes, now } = {}) {
     return null;
   }
 }
-
 
 

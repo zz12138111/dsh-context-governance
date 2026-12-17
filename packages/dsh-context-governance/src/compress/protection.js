@@ -14,13 +14,11 @@
  *   - rollback-point       含回滚/备份/还原点的消息
  *   - artifact             摘要 + checkpoint 产物存在
  *
- * 快照保留 seq/类型/标记数字与路径。压缩后**只重建 latest-user** 的内容副本；
- * `rule-injection` 不重建（`delegated` 留痕）：当前指令/目录由宿主下个 pre-step
- * 自愈（dsh-agent-instructions 重读盘、dsh-tool-skill 按 digest 重发），历史修订版
- * 不重放。重建载荷（text/source）只在内存中保留，不写记忆、不写审计、不落盘。
+ * 快照只保留 seq/类型/标记数字与路径。压缩后**不重建任何原话副本、不产生任何消息**；
+ * `rule-injection` 只做委托分类（`delegated` 留痕）：当前指令/目录由宿主下个 pre-step
+ * 自愈（dsh-agent-instructions 重读盘、dsh-tool-skill 按 digest 重发），历史修订版不重放。
+ * 1.1.2 取消压缩后的 gov 自动回注（既有新会话首步 memoryHeader 保留，不属压缩回注）：保护记录照常写入记忆，模型可按需用 mem_* 主动查询。
  */
-
-import { randomUUID } from 'node:crypto';
 
 export const PROTECTION_CHECKS = Object.freeze([
   'artifact',
@@ -338,87 +336,38 @@ export function expectedSurface(snapshot, shadowedSeqs, checkpointSeq) {
   return nodes;
 }
 
-/** 从 summary 事件求 shadowed seq；供 runtime 在校验前重建 surface 时复用。 */
+/** 从 summary 事件求 shadowed seq；供 runtime 保护校验复用。 */
 export function shadowedSeqsOf(summaryEvent, snapshot) {
   return shadowedNodesFrom(summaryEvent?.data, snapshot);
 }
 
-function rebuildMessage(source, text, compactionId) {
-  const base = source !== null && typeof source === 'object' ? { ...source } : {};
-  return {
-    role: base.kind === 'system-prompt' ? 'system' : 'user',
-    id: randomUUID(),
-    content: [{ type: 'text', text }],
-    source: {
-      ...base,
-      plugin: 'context-governance',
-      form: 'surface-rebuild',
-      cycle: compactionId,
-    },
-  };
-}
-
 /**
- * 用户 A：宿主压缩后只重建 `latest-user` 的内容副本（同源 text/source，新 seq 供校验）。
- * `rule-injection`（指令/目录，含 skill-catalog）**不重建**，只记 `delegated(host-self-heal)`；
- * 当前指令/目录由宿主下个 pre-step 自愈（read-disk / digest 重发），历史修订版不重放。
- *
- * append 失败不抛，保留原 seq，由 loss 审计暴露；返回 latestUser 的实际 append seq。
+ * 1.1.2 压缩路径零自动回注：压缩后不重建 latest-user、不 append 任何消息（连旧 surface-rebuild 也砍）；不涉及既有 memoryHeader。
+ * 只对 shadowed/缺失的规则做纯分类委托（delegated → host-self-heal），由 runtime 登记
+ * self-heal pending 观察宿主下一完整 turn 是否重注 agent-instructions / skill-catalog。
+ * 不接收 session，不读正文，不改 snapshot，不写审计，不产生任何会话事件。
  */
-export function rebuildProtectionSurface(session, snapshot, {
+export function collectDelegatedSelfHealRules(snapshot, {
   shadowedSeqs = [],
   postSurfaceNodes = null,
-  compactionId = null,
 } = {}) {
-  const rebuilt = { latestUser: null, rules: [], failures: [], skipped: [], delegated: [] };
-  if (snapshot === null || typeof snapshot !== 'object') return rebuilt;
-  if (typeof session?.append !== 'function') {
-    rebuilt.failures.push('session-append-unavailable');
-    return rebuilt;
-  }
+  const delegated = [];
+  if (snapshot === null || typeof snapshot !== 'object') return { delegated };
   const shadowed = new Set(shadowedSeqs);
   const after = new Set(Array.isArray(postSurfaceNodes) ? postSurfaceNodes : snapshot.nodes);
-  const append = (type, message) => {
-    try {
-      const appended = session.append(type, message, { surfaceOp: 'append' });
-      const seq = appended?.seq;
-      if (Number.isInteger(seq)) return seq;
-      rebuilt.failures.push('append-returned-no-seq');
-      return null;
-    } catch (error) {
-      rebuilt.failures.push(`append-threw:${String(error?.message ?? error).slice(0, 120)}`);
-      return null;
-    }
-  };
-
-  const latest = snapshot.latestUser;
-  if (latest !== null && latest !== undefined
-    && (shadowed.has(latest.seq) || !after.has(latest.seq))
-    && typeof latest.text === 'string' && latest.text !== '') {
-    const seq = append('user/message', rebuildMessage(latest.source, latest.text, compactionId));
-    if (seq !== null) {
-      const originalSeq = latest.seq;
-      snapshot.latestUser = { ...latest, originalSeq, seq, rebuilt: true };
-      rebuilt.latestUser = { seq, originalSeq, chars: latest.text.length };
-    }
-  } else if (latest !== null && latest !== undefined
-    && (shadowed.has(latest.seq) || !after.has(latest.seq))) {
-    rebuilt.failures.push('latest-user-payload-missing');
-  }
-
-  // 用户 A（官方自愈口径）：指令/目录（含 skill-catalog）不在插件侧重建立。
+  // 官方自愈口径：指令/目录（含 skill-catalog）不在插件侧重建。
   // 宿主每个 pre-step 会重读盘并重发 baseline（dsh-agent-instructions/src/index.ts:330-356），
   // 并按 digest 重发目录（dsh-tool-skill/src/index.ts:217-246）；历史修订版不重放。
   for (const rule of [...snapshot.rules]) {
     const isShadowed = shadowed.has(rule.seq) || !after.has(rule.seq);
     if (!isShadowed) continue;
-    rebuilt.delegated.push({
+    delegated.push({
       ruleSeq: rule.seq,
       kind: rule.kind ?? rule.source?.kind ?? null,
       reason: 'host-self-heal',
     });
   }
-  return rebuilt;
+  return { delegated };
 }
 
 function shadowedNodesFrom(summaryData, snapshot) {
@@ -636,8 +585,8 @@ export function verifyProtection({
     }));
   }
 
-  // 保护口径补丁（C34 作废后的遗留假 fail）：摘要文本不是唯一凭据——若该类已被保护条目
-  // materialize + 回注，则信息没有丢，判 pass（detail 记明覆盖条目 id，便于审计回溯）。
+  // 保护口径补丁（C34 作废后的遗留假 fail）：摘要文本不是唯一凭据——若该类对应保护条目已 materialize，
+  // 按现判据由 fail 改 pass（detail 记覆盖条目 id，便于审计回溯）。G3：仅表保护记录已物化，不表上下文无损、不背书原话仍在。
   if (protectionCoverage !== null && typeof protectionCoverage === 'object') {
     const kindOfClass = {
       'latest-user-message': 'latest-user',
@@ -658,7 +607,7 @@ export function verifyProtection({
       if (match === undefined) continue;
       item.status = 'pass';
       item.coveredByProtection = match.id;
-      item.detail = `${item.detail}；已由保护条目 ${match.id} 覆盖（materialized + reinjected）`;
+      item.detail = `${item.detail}；已由保护条目 ${match.id} 覆盖（materialized，可由 mem_* 按 ID 查询）`;
     }
   }
 

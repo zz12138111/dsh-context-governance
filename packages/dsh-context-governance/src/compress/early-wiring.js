@@ -212,7 +212,6 @@ export function wireEarlyCompaction(options = {}) {
       compaction: report?.compaction ?? 'unknown',
       protection: report?.protection ?? null,
       failures,
-      reinjected: report?.reinjected ?? null,
       // 需求 2026-10-27 收紧③：字段名用 reconcileDelayMs，与 early-report-wait.waitedMs 区分。
       reconcileDelayMs: Math.max(0, Math.round(now() - entry.writtenAt)),
       source: 'late-report',
@@ -483,7 +482,6 @@ export function wireEarlyCompaction(options = {}) {
       failures: result.accepted === true && Array.isArray(fresh?.failures)
         ? fresh.failures.map((failure) => failure.name)
         : [],
-      reinjected: result.accepted === true ? (fresh?.reinjected ?? null) : null,
       compactionId: fresh?.compactionId ?? null,
       ...(preProtect?.ok === true ? { cycle: preProtect.cycleKey, phase: 'early-prewrite' } : {}),
       reason: result.reason ?? null,

@@ -100,6 +100,8 @@ function runCycle(ctx, session, built) {
 
 async function flush() {
   for (let index = 0; index < 8; index += 1) await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  for (let index = 0; index < 4; index += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
 async function withStore(fn) {
@@ -130,6 +132,8 @@ test('M1.2 tokenMeter：晚注册服务在 apply 后可用（按需获取 + inje
     const session = liveSession(built);
     runCycle(ctx, session, built);
     await flush();
+    await guard.flush();
+    await flush();
     const cost = (await readAudit(store)).find((entry) => entry.event === 'compaction-cost');
     assert.ok(cost);
     assert.ok(cost.tokensBefore > 0);
@@ -149,6 +153,8 @@ test('M1.2 tokenMeter：无 inject 时按需读取也能拿到晚注册服务', 
     const built = buildCompaction({ before: healthyMessages(), summary: FIVE_SECTION_SUMMARY, start: 2, end: 11 });
     const session = liveSession(built);
     runCycle(ctx, session, built);
+    await flush();
+    await guard.flush();
     await flush();
     const cost = (await readAudit(store)).find((entry) => entry.event === 'compaction-cost');
     assert.ok(cost);
@@ -185,8 +191,12 @@ test('M1.2 usage 兜底：meters 缺失时 tokensBefore/After 来自 assistant/m
     handler(session, usageEvent(19_999, { inputTokens: 100, cacheReadTokens: 20, cacheWriteTokens: 5, outputTokens: 7 }));
     runCycle(ctx, session, built);
     await flush();
+    await guard.flush();
+    await flush();
     // compaction/end 后第一条 assistant/message
     handler(session, usageEvent(20_001, { inputTokens: 50, cacheReadTokens: 10, cacheWriteTokens: 0, outputTokens: 3 }));
+    await flush();
+    await guard.flush();
     await flush();
     const cost = (await readAudit(store)).find((entry) => entry.event === 'compaction-cost');
     assert.ok(cost);
@@ -208,6 +218,8 @@ test('M1.2 两路都缺：null + none，不伪造；stop 冲刷未等到 after �
     const built = buildCompaction({ before: healthyMessages(), summary: FIVE_SECTION_SUMMARY, start: 2, end: 11 });
     const session = liveSession(built);
     runCycle(ctx, session, built);
+    await flush();
+    await guard.flush();
     await flush();
     let cost = (await readAudit(store)).find((entry) => entry.event === 'compaction-cost');
     assert.equal(cost, undefined, '未到 after usage 前不落半条成本');
@@ -233,6 +245,8 @@ test('M1.2 /cg status：last-cost 显示 before/after 与来源', async () => {
     ctx.setMeter(meterFor(10));
     const built = buildCompaction({ before: healthyMessages(), summary: FIVE_SECTION_SUMMARY, start: 2, end: 11 });
     runCycle(ctx, liveSession(built), built);
+    await flush();
+    await guard.flush();
     await flush();
     const command = createStatusCommand({ store, getGuard: () => guard, audit: guard.auditLog });
     const result = await command.handler({ rawInput: 'status' });

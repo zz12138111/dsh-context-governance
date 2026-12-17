@@ -41,7 +41,7 @@ test('未知 provider → observe-only', () => {
 });
 
 test('宿主版本出矩阵 → observe-only', () => {
-  const adapter = checked(detectAdapter({ compaction: new BasicCompactionEngine(), hostVersion: '0.3.0' }));
+  const adapter = checked(detectAdapter({ compaction: new BasicCompactionEngine(), hostVersion: '0.4.0' }));
   const selection = selectMode({ adapter });
   assert.equal(selection.mode, 'observe-only');
   assert.ok(selection.conflicts.some((conflict) => conflict.code === 'host-version-out-of-matrix' && conflict.severity === 'error'));

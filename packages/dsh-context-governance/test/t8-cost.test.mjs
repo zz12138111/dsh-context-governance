@@ -87,6 +87,8 @@ function runCycle(ctx, session, built) {
 
 async function flush() {
   for (let index = 0; index < 6; index += 1) await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  for (let index = 0; index < 4; index += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
 async function withStore(fn) {
@@ -116,6 +118,8 @@ test('T8-2 成本记录：主键/维度/数值/口径齐全，实测与估算分
     const session = liveSession(built);
     runCycle(ctx, session, built);
     await flush();
+    await guard.flush();
+    await flush();
 
     const audit = await readAudit(store);
     const cost = audit.find((entry) => entry.event === 'compaction-cost');
@@ -129,19 +133,19 @@ test('T8-2 成本记录：主键/维度/数值/口径齐全，实测与估算分
     assert.match(cost.occurredAt, /^\d{4}-\d{2}-\d{2}T/);
     // tokenMeter 提供 tokensBefore/After（每节点 100，按 surface 节点数）
     assert.equal(cost.tokensBefore, built.session.surface.nodes.length * 100);
-    assert.equal(cost.tokensAfter, session.surface.nodes.length * 100, 'after 包含本次回注新增的节点');
+    assert.equal(cost.tokensAfter, session.surface.nodes.length * 100, '1.1.2 无回注新增节点，after 仅按当前 surface');
     // 压缩事件提供 shadowed/summary/usage
     assert.equal(cost.tokensShadowed, 1000);
     assert.equal(cost.tokensSummary, 10);
     assert.deepEqual(cost.backendUsage, {
       inputTokens: 10, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 20,
     });
-    // 回注 token 为字符估算
-    assert.ok(cost.tokensInjected > 0);
-    assert.ok(cost.injectedEntries >= 1);
+    // 1.1.2 零自动回注：注入 token/条数恒 0，gov 不再有字符估算
+    assert.equal(cost.tokensInjected, 0);
+    assert.equal(cost.injectedEntries, 0);
     assert.equal(cost.backendCostSource, 'measured');
-    assert.equal(cost.governanceCostSource, 'estimated');
-    assert.equal(cost.estimateMethod, 'chars/4');
+    assert.equal(cost.governanceCostSource, 'unknown');
+    assert.equal(cost.estimateMethod, 'none');
     assert.equal(cost.auditVersion, 'cost-v1.4');
     assert.equal(cost.auditVersion.startsWith('cost-v1'), true, 'P3-6：读方按 cost-v1 前缀匹配仍应命中');
     assert.equal(cost.tokensPruned, null);
@@ -171,6 +175,8 @@ test('T8-2 成本记录：无 tokenMeter / 无 usage 时标 unknown，不伪造�
     const session = liveSession(built);
     runCycle(ctx, session, built);
     await flush();
+    await guard.flush();
+    await flush();
     guard.stop();
     const cost = (await readAudit(store)).find((entry) => entry.event === 'compaction-cost');
     assert.ok(cost);
@@ -182,7 +188,8 @@ test('T8-2 成本记录：无 tokenMeter / 无 usage 时标 unknown，不伪造�
     assert.equal(cost.backendCostSource, 'unknown');
     assert.equal(cost.tokensSummary, null);
     assert.equal(cost.tokensShadowed, null, '缺 shadowedTokenCount 应为 null（不是 0）');
-    assert.equal(cost.governanceCostSource, 'estimated', '回注仍有字符估算');
+    assert.equal(cost.governanceCostSource, 'unknown', '1.1.2 无回注估算');
+    assert.equal(cost.estimateMethod, 'none');
     guard.stop();
   });
 });
@@ -197,6 +204,8 @@ test('P3：usage={} 空对象时标 unknown，不写 backendUsage', async () => 
     summaryEvent.data.usage = {};
     const session = liveSession(built);
     runCycle(ctx, session, built);
+    await flush();
+    await guard.flush();
     await flush();
     guard.stop();
     const cost = (await readAudit(store)).find((entry) => entry.event === 'compaction-cost');
@@ -223,6 +232,8 @@ test('P3：late-start 周期的 trigger 按 summary.sourceCommandId 判定 manua
     session.surface.nodes = [...built.postSurface];
     handler(session, built.events.find((item) => item.type === 'compaction/end'));
     await flush();
+    await guard.flush();
+    await flush();
     guard.stop();
     const cost = (await readAudit(store)).find((entry) => entry.event === 'compaction-cost');
     assert.ok(cost);
@@ -240,6 +251,8 @@ test('T8-2 成本记录不含正文/标题/路径', async () => {
     const session = liveSession(built);
     runCycle(ctx, session, built);
     await flush();
+    await guard.flush();
+    await flush();
     const raw = await fs.readFile(path.join(store.rootDir, 'audit.jsonl'), 'utf8');
     for (const needle of ['最新一条用户消息', '继续。', '511/958', 'D:\\\\backup', 'pre-t3.zip', 'Goal and intent']) {
       assert.equal(raw.includes(needle), false, `audit 泄漏 ${needle}`);
@@ -248,7 +261,7 @@ test('T8-2 成本记录不含正文/标题/路径', async () => {
   });
 });
 
-test('T8-2 tokensDropped：下一次压缩 shadow 掉回注时计入成本', async () => {
+test('1.1.2 tokensDropped：零自动回注后连续压缩不再有回注被吞/tokensDropped 恒 0', async () => {
   await withStore(async (store) => {
     const ctx = makeCtx({ meterNodes: 10 });
     const guard = new CompressionGuard({ resolveScope: () => ({ mode: 'single-root', root: 'test-root', cwd: '', governed: true, skipReason: null, unattributed: false }), ctx, hostVersion: '0.2.1-rc.2', store, logger: ctx.logger });
@@ -257,8 +270,9 @@ test('T8-2 tokensDropped：下一次压缩 shadow 掉回注时计入成本', asy
     const session = liveSession(built);
     runCycle(ctx, session, built);
     await flush();
-    const [injected] = session.appended;
-    assert.ok(injected, '前置：第一次周期应回注');
+    await guard.flush();
+    await flush();
+    assert.equal(session.appended.length, 0, '前置：第一次周期零自动回注');
 
     const built2 = buildCompaction({
       compactionId: 'cmp-drop',
@@ -270,18 +284,22 @@ test('T8-2 tokensDropped：下一次压缩 shadow 掉回注时计入成本', asy
       summary: FIVE_SECTION_SUMMARY,
       start: 2,
       end: 11,
-      shadowedSeqs: [injected.seq],
+      shadowedSeqs: [102],
     });
     runCycle(ctx, liveSession(built2), built2);
     await flush();
+    await guard.flush();
+    await flush();
     const cost = (await readAudit(store)).filter((entry) => entry.event === 'compaction-cost').at(-1);
     assert.equal(cost.compactionId, 'cmp-drop');
-    assert.ok(cost.tokensDropped > 0, 'tokensDropped 应来自 reinjection-shadowed');
+    assert.equal(cost.tokensDropped, 0, '无回注则 tokensDropped 不再来自 reinjection-shadowed');
+    const audit = await readAudit(store);
+    assert.equal(audit.some((entry) => entry.event === 'reinjection-shadowed'), false);
     guard.stop();
   });
 });
 
-test('P3-2 shadowedSeqs 缺失时用 shadowedRange 兜底判定回注被吞', async () => {
+test('1.1.2 P3-2：shadowedSeqs 缺失/shadowedRange 兜底路径也不再产生回注被吞审计', async () => {
   await withStore(async (store) => {
     const ctx = makeCtx({ meterNodes: 10 });
     const guard = new CompressionGuard({ resolveScope: () => ({ mode: 'single-root', root: 'test-root', cwd: '', governed: true, skipReason: null, unattributed: false }), ctx, hostVersion: '0.2.1-rc.2', store, logger: ctx.logger });
@@ -290,8 +308,10 @@ test('P3-2 shadowedSeqs 缺失时用 shadowedRange 兜底判定回注被吞', as
     const session = liveSession(built);
     runCycle(ctx, session, built);
     await flush();
-    const [injected] = session.appended;
-    assert.ok(injected);
+    await guard.flush();
+    await flush();
+    assert.equal(session.appended.length, 0);
+    const shadowSeq = 102;
 
     const built2 = buildCompaction({
       compactionId: 'cmp-range',
@@ -307,12 +327,13 @@ test('P3-2 shadowedSeqs 缺失时用 shadowedRange 兜底判定回注被吞', as
     });
     const summaryEvent = built2.events.find((item) => item.type === 'compaction/summary');
     summaryEvent.data.shadowedSeqs = [];
-    summaryEvent.data.shadowedRange = { start: injected.seq, end: injected.seq };
+    summaryEvent.data.shadowedRange = { start: shadowSeq, end: shadowSeq };
     runCycle(ctx, liveSession(built2), built2);
     await flush();
+    await guard.flush();
+    await flush();
     const audit = await readAudit(store);
-    assert.ok(audit.some((entry) => entry.event === 'reinjection-shadowed' && entry.compactionId === 'cmp-range'),
-      'shadowedRange 兜底失败：没有 reinjection-shadowed');
+    assert.equal(audit.some((entry) => /^reinjection/.test(entry.event)), false, '零自动回注：无 reinjection-shadowed');
     guard.stop();
   });
 });

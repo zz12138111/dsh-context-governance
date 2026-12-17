@@ -1,9 +1,8 @@
 /**
- * 用户 A（官方自愈口径）回归：
- *  - 指令/目录（含 skill-catalog）不再重建 → 无 surface-rebuild-skipped/resolved/pending；
- *    rule-injection 记 skip(host-self-heal)，不计 compaction-loss；
- *  - latestUser 仍重建；
- *  - 回滚开关 rebuild.enabled=false → 无重建、旧口径 loss（无分型字段）；
+ * 1.1.2 零自动回注 / 砍 surface-rebuild 回归：
+ *  - 任何原话/规则/notice 都不重建、不 append（session.appended=0）；
+ *    rule-injection 仍记 skip(host-self-heal)，由宿主下一完整 turn 自愈观察；
+ *  - 旧 rebuildEnabled 选项已无效果（不再有 surface-rebuild-disabled/重建/旧口径 loss）；
  *  - 重启恢复：无 pending 时不写 resolved/loss；审计轮转 → recovery-incomplete。
  */
 import assert from 'node:assert/strict';
@@ -84,6 +83,9 @@ async function runGuard({ rebuildEnabled, auditFile } = {}) {
   session.surface.nodes = [...built.postSurface];
   handler(session, eventOf(built, 'compaction/end'));
   await new Promise((resolve) => setTimeout(resolve, 20));
+  await guard.flush().catch(() => {});
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await new Promise((resolve) => setImmediate(resolve));
   return {
     guard, audits, session, built, handler,
     cleanup: async () => {
@@ -95,15 +97,10 @@ async function runGuard({ rebuildEnabled, auditFile } = {}) {
   };
 }
 
-test('用户 A：指令/目录不重建 → 零 skip/resolved/loss，rule-injection skip，latestUser 仍重建', async () => {
+test('1.1.2：不重建任何原话/规则/消息（appended=0），rule-injection 仍委托宿主自愈 skip；按现行 materialized 覆盖判据不写 loss（不表上下文无损）', async () => {
   const g = await runGuard();
   try {
-    // 只重建 latestUser。
-    assert.ok(g.session.appended.some((item) => item.type === 'user/message'
-      && item.data?.content?.[0]?.text === '最新一条用户消息：继续。'));
-    assert.equal(g.session.appended.filter((item) => item.type === 'system/message').length, 0);
-    assert.equal(g.session.appended.filter((item) => item.type === 'user/message'
-      && item.data?.content?.[0]?.text === 'AGENTS.md rules').length, 0, '指令不得重建');
+    assert.equal(g.session.appended.length, 0, '不重建 latestUser，也不 append 任何通知/系统消息');
     // 无 pending 三态、无 loss。
     assert.equal(g.audits.filter((item) => item.event === 'surface-rebuild-skipped').length, 0);
     assert.equal(g.audits.filter((item) => item.event === 'surface-rebuild-resolved').length, 0);
@@ -119,18 +116,15 @@ test('用户 A：指令/目录不重建 → 零 skip/resolved/loss，rule-inject
   }
 });
 
-test('回滚开关：rebuild.enabled=false → 无重建、旧口径 loss（无分型字段）', async () => {
+test('已废弃 rebuildEnabled=false：无效果，仍零重建/零 append；按现行 materialized 覆盖判据零 loss（不表上下文无损）', async () => {
   const g = await runGuard({ rebuildEnabled: false });
   try {
-    assert.equal(g.audits.filter((item) => item.event === 'surface-rebuild-disabled').length, 1);
+    assert.equal(g.session.appended.length, 0);
+    assert.equal(g.audits.filter((item) => item.event === 'surface-rebuild-disabled').length, 0);
     assert.equal(g.audits.filter((item) => item.event === 'surface-rebuild-skipped').length, 0);
     assert.equal(g.audits.filter((item) => item.event === 'surface-rebuild-resolved').length, 0);
-    assert.equal(g.session.appended.filter((item) => item.type === 'user/message'
-      && item.data?.source?.form === 'surface-rebuild').length, 0);
-    const loss = g.audits.filter((item) => item.event === 'compaction-loss');
-    assert.equal(loss.length, 1);
-    assert.equal(loss[0].details.disposition, undefined);
-    assert.equal(loss[0].details.lossClass, undefined);
+    assert.equal(g.audits.filter((item) => item.event === 'compaction-loss').length, 0);
+    assert.equal(g.guard.status.lastReport?.ok, true);
   } finally {
     await g.cleanup();
   }

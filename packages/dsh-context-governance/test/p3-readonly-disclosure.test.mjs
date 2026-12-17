@@ -81,7 +81,12 @@ test('L3 负向：正常根不出现 unavailable / b1-host-native-unprotected', 
     handler(session, checkpointOf(built));
     session.surface.nodes = [...built.postSurface];
     handler(session, eventOf(built, 'compaction/end'));
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    // 1.1.2 end 收尾等保护物化完成后再 verify；轮询到 lastReport 出现（上限 2s），不靠固定短墙钟。
+    const deadline = Date.now() + 2000;
+    while (guard.status.lastReport === null && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await guard.flush().catch(() => {});
+    }
     const status = guard.status;
     assert.ok(status.lastReport !== null);
     assert.notEqual(status.lastReport.protection, 'unavailable');

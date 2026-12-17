@@ -4,7 +4,7 @@
  * 设计约束：
  * - **不替换 `ctx.compaction`**。治理层只读取引擎、订阅会话事件；后端切换需要人工操作。
  * - 本文件不 import 任何 `@deepseek-ai/*` 包；宿主信息全部由调用方探测后传入。
- * - 识别是“行为标记 + 类名”启发式：未知时一律降级为 observe-only，不猜。
+ * - 识别是“行为标记 + 类名”启发式：未知时 selectMode 只返回 observe-only 状态标签，不猜。
  */
 
 import { createRequire } from 'node:module';
@@ -22,28 +22,21 @@ export const REWRITE_BOUNDARIES = Object.freeze(['replace-span', 'append-checkpo
 export const PROTECTION_ROLES = Object.freeze(['enforcer', 'validator', 'observer', 'unknown']);
 
 /**
- * **实测证据集**：只放本机真跑过的宿主组合。名字里的 `DEFAULT` 指“默认事实”，
- * **不是**对外声明真源——对外承诺在 `package.json` 的 `engines.dsh`（由本数组 + `DECLARED_UNVERIFIED_HOST`
- * 顺序拼接而成，见 `C1`）。把未验证组合塞进本数组＝把“声明”冒充“实测”，禁止。
+ * **宿主矩阵**：`host` 与 `package.json` 的 `engines.dsh` 逐段同值（C1 恒等式）。
+ * 0.3.x 已按实跑基线 `0.3.0-rc.3` 转正：event-level 可用（rc.2 仅加载证据；全 0.3.0 线为声明范围）；
+ * 识别到受支持 provider 的 full 分支在 0.3.x 未实测、不宣称；不按宿主版本额外拦 full，也不逐一适配第三方压缩插件。
  *
  * 宿主按“同 rc 线区间”匹配，避免每次小版本升级就降级：
  *   `>=0.2.1-rc.2 <0.2.2-0` → 接受 0.2.1-rc.2 及更高 rc、0.2.1 稳定版；
- *   `>=0.2.2-rc.3 <0.3.0-0` → 接受 0.2.2-rc.3 及更高 rc、0.2.2 稳定版；0.3.0 线挡住。
+ *   `>=0.2.2-rc.3 <0.3.0-0` → 接受 0.2.2-rc.3 及更高 rc、0.2.2 稳定版；
+ *   `>=0.3.0-0 <0.4.0-0` → 覆盖 0.3.0 整线（rc.0 起及正式版、后续 0.3.x）；0.4.0 线挡住。
  *   （`satisfiesRange` 不支持 `||`，引擎串不得喂给它，区间判定只走本数组逐项 any-match。）
  * context-zip 仍按已知版本枚举；`unknown` 只告警、不降级（引擎标记已能识别）。
  */
 export const DEFAULT_MATRIX = Object.freeze({
-  host: Object.freeze(['>=0.2.1-rc.2 <0.2.2-0', '>=0.2.2-rc.3 <0.3.0-0']),
+  host: Object.freeze(['>=0.2.1-rc.2 <0.2.2-0', '>=0.2.2-rc.3 <0.3.0-0', '>=0.3.0-0 <0.4.0-0']),
   contextZip: Object.freeze(['0.1.10']),
 });
-
-/**
- * 已声明、未在本机验证的宿主线（1.1.2，用户 2026-12-12 裁 B：扩声明但标注未验证）。
- * 只进 `engines.dsh`（安装门槛），**不进 `DEFAULT_MATRIX.host`**（实测证据集）：
- * 0.3.x 在运行时仍被判 `host-version-out-of-matrix`（severity=error）→ `observe-only`，不得写成“已适配”。
- * 验证完成时：把该区间移入 `DEFAULT_MATRIX.host`、删掉本常量、把 `C1` 的 `host.length` 2→3——同一提交，diff 可见。
- */
-export const DECLARED_UNVERIFIED_HOST = '>=0.3.0-0 <0.4.0-0';
 
 
 export function parseSemver(value) {

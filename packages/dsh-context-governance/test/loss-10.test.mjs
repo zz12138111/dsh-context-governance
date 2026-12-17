@@ -77,6 +77,8 @@ async function flush() {
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await new Promise((resolve) => setImmediate(resolve));
 }
 
 async function readAudit(store) {
@@ -113,7 +115,7 @@ function lossBuilt(compactionId, { manual = false, startSeq = 100 } = {}) {
   return built;
 }
 
-test('#10 auto（manual:false）保护失败 → compaction-loss(auto) 恰 1 条', async () => {
+test('1.1.2 auto（G3）：取消重建后经既有 materialized 覆盖判据 pass（仅表保护记录已物化，不表上下文无损）；按现判据不写 loss', async () => {
   await withStore(async (store) => {
     const built = lossBuilt('loss-auto-1');
     const session = liveSession(built, { appendFails: true });
@@ -124,6 +126,8 @@ test('#10 auto（manual:false）保护失败 → compaction-loss(auto) 恰 1 条
       emitThroughEnd(ctx, session, built);
       // 让 end 的 microtask 先把周期挂到 pendingCosts，再来首条 assistant/message 补齐 tokensAfter。
       await flush();
+      await guard.flush();
+      await flush();
       ctx.handlers[0].handler(session, {
         seq: 9999,
         type: 'assistant/message',
@@ -131,18 +135,17 @@ test('#10 auto（manual:false）保护失败 → compaction-loss(auto) 恰 1 条
       });
       await flush();
       await guard.flush();
+      await flush();
+      await guard.flush();
       const audit = await readAudit(store);
       const losses = audit.filter((entry) => entry.event === 'compaction-loss');
-      assert.equal(losses.length, 1);
-      assert.equal(losses[0].sessionId, session.id);
-      assert.equal(losses[0].compactionId, 'loss-auto-1');
-      assert.equal(losses[0].manual, false);
-      assert.equal(losses[0].trigger, 'auto');
-      assert.ok(losses[0].failures.includes('latest-user-message'));
-      assert.equal(losses[0].entries, 4);
-      assert.equal(losses[0].auditVersion, 'loss-v1.0');
+      assert.equal(losses.length, 0, '按现行 protectionCoverage 判据：保护记录已物化→pass/不写 loss；仅表记录已物化，不表上下文无损、不背书原话仍在');
+      const report = guard.status.lastReport;
+      const latest = report?.checks?.find((item) => item.name === 'latest-user-message');
+      assert.equal(latest?.status, 'pass');
+      assert.ok(latest?.coveredByProtection, '通过既有 protectionCoverage 判据覆盖');
+      assert.equal(report.ok, true);
       assert.equal(audit.some((entry) => entry.event === 'manual-compaction-loss'), false, '旧名不得新写');
-      assert.equal(losses.length, 1, '同周期不得重复');
       const cost = audit.find((entry) => entry.event === 'compaction-cost');
       assert.equal(cost.auditVersion, 'cost-v1.4', 'cost 版本不随 loss 变');
     } finally {
@@ -151,7 +154,7 @@ test('#10 auto（manual:false）保护失败 → compaction-loss(auto) 恰 1 条
   });
 });
 
-test('#10 manual 保护失败 → compaction-loss(manual)，不写旧名', async () => {
+test('1.1.2 manual（G3）：已 materialized 保护条目按原覆盖判据 pass（仅表保护记录已物化，不表上下文无损），按现判据不写 loss/旧名', async () => {
   await withStore(async (store) => {
     const built = lossBuilt('loss-manual-1', { manual: true, startSeq: 200 });
     const session = liveSession(built, { appendFails: true });
@@ -162,12 +165,13 @@ test('#10 manual 保护失败 → compaction-loss(manual)，不写旧名', async
       emitThroughEnd(ctx, session, built);
       await flush();
       await guard.flush();
+      await flush();
+      await guard.flush();
       const audit = await readAudit(store);
       const losses = audit.filter((entry) => entry.event === 'compaction-loss');
-      assert.equal(losses.length, 1);
-      assert.equal(losses[0].manual, true);
-      assert.equal(losses[0].trigger, 'manual');
-      assert.equal(losses[0].auditVersion, 'loss-v1.0');
+      assert.equal(losses.length, 0);
+      assert.equal(guard.status.lastReport?.manual, true);
+      assert.equal(guard.status.lastReport?.ok, true);
       assert.equal(audit.some((entry) => entry.event === 'manual-compaction-loss'), false);
     } finally {
       guard.stop();
@@ -175,7 +179,7 @@ test('#10 manual 保护失败 → compaction-loss(manual)，不写旧名', async
   });
 });
 
-test('#10 两个周期（auto+manual）各一条 loss，不串', async () => {
+test('1.1.2 两个周期（auto+manual + G2 deduped）：按现覆盖判据零 loss（不表上下文无损），报告 manual/trigger 不串', async () => {
   await withStore(async (store) => {
     const ctx = makeCtx();
     const guard = new CompressionGuard({ resolveScope: scopeResolver, ctx, store, hostVersion: '0.2.1-rc.2' });
@@ -185,16 +189,24 @@ test('#10 两个周期（auto+manual）各一条 loss，不串', async () => {
       const session = liveSession(auto, { appendFails: true });
       emitThroughEnd(ctx, session, auto);
       await flush();
+      await guard.flush();
+      await flush();
       const manual = lossBuilt('loss-pair-manual', { manual: true, startSeq: 500 });
       const manualSession = liveSession(manual, { appendFails: true });
       emitThroughEnd(ctx, manualSession, manual);
       await flush();
       await guard.flush();
-      const losses = (await readAudit(store)).filter((entry) => entry.event === 'compaction-loss');
-      assert.equal(losses.length, 2);
-      assert.deepEqual(losses.map((entry) => entry.trigger), ['auto', 'manual']);
-      assert.deepEqual(losses.map((entry) => entry.manual), [false, true]);
-      assert.notEqual(losses[0].compactionId, losses[1].compactionId);
+      await flush();
+      await guard.flush();
+      // 无 tokenMeter/after usage 的成本行由 stop 冲刷（两周期都在等 after）。
+      guard.stop();
+      const audit = await readAudit(store);
+      const lossEntries = audit.filter((entry) => entry.event === 'compaction-loss');
+      assert.equal(lossEntries.length, 0, JSON.stringify(lossEntries));
+      const costs = audit.filter((entry) => entry.event === 'compaction-cost');
+      assert.equal(costs.length, 2);
+      assert.deepEqual(costs.map((entry) => entry.trigger), ['auto', 'manual']);
+      assert.notEqual(costs[0].compactionId, costs[1].compactionId);
     } finally {
       guard.stop();
     }
@@ -218,6 +230,8 @@ test('#10 保护通过（无 failures）→ 不写 loss', async () => {
       emitThroughEnd(ctx, session, built);
       await flush();
       await guard.flush();
+      await flush();
+      await guard.flush();
       const audit = await readAudit(store);
       assert.equal(audit.some((entry) => entry.event === 'compaction-loss' || entry.event === 'manual-compaction-loss'), false);
     } finally {
@@ -235,6 +249,8 @@ test('#10 晚挂载（未观测 start）→ manual:false/trigger:auto', async ()
     guard.start();
     try {
       emitWithoutStart(ctx, session, built);
+      await flush();
+      await guard.flush();
       await flush();
       await guard.flush();
       const loss = (await readAudit(store)).find((entry) => entry.event === 'compaction-loss');

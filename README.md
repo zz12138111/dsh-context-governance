@@ -2,25 +2,25 @@
 
 面向 **DeepSeek Harness（DSH）** 的上下文治理插件：**压缩前后不断线**。
 
-在系统压缩上下文之前，把任务态（目标、待办、最近决定、关键约束）写进**会话级记忆**；压缩后只回注 ID / 状态 / 指针，让下一次模型调用接得上。
+在系统压缩上下文之前，把任务态（目标、待办、最近决定、关键约束）写进**会话级记忆**；压缩后不再自动回注，需要时由模型用 `mem_*` 主动查询（默认生产接线带非空 session id 时，按 ID 查根库受保护条目：指针库优先、根库只读补缺）。
 
 - **谁适合**：长任务（单次 >20 轮）、长工具链、需要跨会话接着干、同时开多个工作区的人。
 - **谁不适合**：只问几句短问题的人；要求压缩后原文一字不差完整保留的人。
 
 ## 它做什么 / 不做什么
 
-- **不换压缩引擎**：沿用宿主（或 `context-zip`），只做观测、保护与回注，不写第二个压缩器。
+- **不换压缩引擎**：沿用宿主（或 `context-zip`），只做观测与保护写入记忆，不写第二个压缩器；1.1.2 起只取消**压缩后的 gov 自动回注**，既有新会话首步 `memoryHeader` 等能力保留（非压缩回注，不用于推送受保护 MEM 指针）。
 - **记忆是文件**：会话指针库在 `<DSH home>/context-governance/sessions/<sessionId>/`，可读、可手工修；无数据库、无向量检索。
 - **有 session id 即纳入治理**：不要求工作区有 `.git`；root 只作审计/压缩分组，**记忆按会话隔离**。
 - **不防误删**：不能阻止模型执行 `rm -rf` 这类危险命令。
-- **不存原文**：压缩不可逆，旧对话会被丢弃，只留记忆指针；重要结论请自行存档。
+- **不存原文**：压缩不可逆，旧对话会被丢弃，只留记忆条目；重要结论请自行存档。
 - **不做图表与计费**：只提供 token 级单次记录，不折算成钱。
 
 ## 环境（前置）
 
 - **Windows**（实测 Windows 11）；macOS / Linux 未验证。
-- **DSH Desktop**：`engines.dsh = ">=0.2.1-rc.2 <0.2.2-0 || >=0.2.2-rc.3 <0.3.0-0"`。
-  - 0.2.1 线实测到 `0.2.1-rc.3`；0.2.2 线以 `0.2.2-rc.3` 为下界；**0.3.x 已声明（1.1.2 起）、未在本机验证**：安装不再拒载，运行时按 `observe-only` 降级（不承诺压缩治理）。
+- **DSH Desktop**：`engines.dsh = ">=0.2.1-rc.2 <0.2.2-0 || >=0.2.2-rc.3 <0.3.0-0 || >=0.3.0-0 <0.4.0-0"`。
+  - 0.2.1 线实测到 `0.2.1-rc.3`；0.2.2 线以 `0.2.2-rc.3` 为下界；**0.3.x 已转正（1.1.2 起）**：event-level 已实跑（基线 `0.3.0-rc.3`；rc.2 仅加载证据），受支持 provider 按现行判定可进 full 但 **full 未在 0.3.x 实测、不宣称**。
 - **Node.js `>=22.19.0`**。
 - 安装/卸载后需**重启 DSH** 生效。
 
@@ -30,7 +30,7 @@
 
 | 来源 | 拿到的是什么 | 包内文件数 | 适合 |
 |---|---|---|---|
-| **Release zip / npm tarball**（**推荐**） | **发布包**（白名单内容，**无 `test\`**） | **50** | 正常安装 / 验证发布件 |
+| **Release zip**（**推荐**） | **发布包**（白名单内容，**无 `test\`**） | **50** | 正常安装 / 验证发布件 |
 | `git clone` 仓库 | **开发树**（含 `test\` 103 个文件） | 153 | 改代码 / 跑测试 |
 
 ### 推荐路径：发布包（解压到**持久路径**）
@@ -84,7 +84,7 @@ pwsh -NoProfile -File .\dsh-context-governance\packages\dsh-context-governance\i
 
 | 命令 | 作用 |
 |---|---|
-| `/cg status` | 状态：根、窗口、策略、上次压缩/回注/成本、审计 |
+| `/cg status` | 状态：根、窗口、策略、上次压缩/成本、审计 |
 | `/cg roots` | 当前纳管根清单 |
 | `/cg policy show` | 四层策略合成结果与每键来源 |
 | `/cg set <key>=<value>` | 会话内临时改阈值（重启回默认） |
@@ -103,12 +103,12 @@ pwsh -NoProfile -File .\dsh-context-governance\packages\dsh-context-governance\i
 7. token 由快照下发；真实边界是 loopback，**勿在非 loopback 暴露监听**。
 8. （内部发布工具）`compliance-scan.mjs` 按 git 跟踪文件扫；对解包目录运行会假绿。
 
-另：提前压的收益没有 A/B 量化数据；单次压缩有少量重建开销（约 3.4KB/次，**估算值、非逐次实测**）；自动压缩在常规聊天里触发较少（防护重心在长任务）。
+另：提前压的收益没有 A/B 量化数据；1.1.2 起压缩后不再重建原话/自动回注任何消息（无回注文本开销）；自动压缩在常规聊天里触发较少（防护重心在长任务）。
 
 ## 发布形态
 
-- **发布渠道**：GitHub Releases（当前 `v1.1.0`（2026-11-15），附件 `dsh-context-governance-1.1.0-rc.19.zip`（49 文件 / 282,986 B / SHA256 `A3AAD8CD…F9846`））；npm 见下条。
-- **npm**：包名 `dsh-context-governance`；1.1.1 起 `package.json` 已无 `private`（可发布），是否已上架以 npm registry 为准。
+- **发布渠道**：仅 GitHub Releases（当前已发布 `v1.1.1`，tag commit `266723f6c5a6398c953a57303d7a89d220ca959f`，附件 `dsh-context-governance-1.1.1.zip`（50 文件 / 295,595 B / SHA256 `EB11FC51B051B4F7D9702AF7440B83BAFDC51468ED0F90DDCC517DE8E7F5BB9F`，含 `install.ps1`））。
+- **npm**：1.1.2 起彻底退出、不发布（包名 `dsh-context-governance` 不再作为分发渠道）。
 - 发布说明以 **[GitHub Releases](https://github.com/zz12138111/dsh-context-governance/releases)** 为准。
 
 ## 许可
@@ -124,7 +124,7 @@ pwsh -NoProfile -File .\dsh-context-governance\packages\dsh-context-governance\i
 |---|---|---|
 | 窗口到 60% 提前压 | `packages/dsh-context-governance/src/policy.js:14` = `'compact.at': 0.60,` | A |
 | `armed` 默认为开 | `packages/dsh-context-governance/src/policy.js:16` = `'compact.early.armed': true,` | A |
-| `engines.dsh` 三段区间（第三段 0.3.x 已声明、未在本机验证） | `packages/dsh-context-governance/package.json` 的 `engines` 段（当前 HEAD `:50-53`，第三段 `>=0.3.0-0 <0.4.0-0`）；`0.3.x 未在本机验证` | A |
+| `engines.dsh` 三段区间（第三段 0.3.x 已转正，event-level 已实跑，full 未在 0.3.x 实测不宣称） | `packages/dsh-context-governance/package.json` 的 `engines` 段（当前 HEAD `:50-53`，第三段 `>=0.3.0-0 <0.4.0-0`）；`src/compress/adapters.js:36-39` | A |
 | Node `>=22.19.0` | `packages/dsh-context-governance/package.json` 的 `engines.node`（当前 HEAD `:51`） | A |
 | header 条目 8 行 / 整段 800 字符 | `packages/dsh-context-governance/src/memory/header.js:22-23`（`maxLines: 8` / `maxChars: 800`）；硬截断 `:128` | A |
 | 实测约 69 tokens | 历史实测快照：`analysis/req-20261025-11/T3-评测记录.md:29`（3 条、`totalChars=276`、`tokensInjected=69`）；算式 `src/memory/header.js:156` = `Math.ceil(text.length / 4)`（随条目内容变化，非固定值） | B |
@@ -136,7 +136,7 @@ pwsh -NoProfile -File .\dsh-context-governance\packages\dsh-context-governance\i
 | 默认 profile = `$env:DSH_HOME\profiles\desktop`，否则 `~\.dsh\…` | `install.ps1:373-378` | A |
 | `v1.1.0`（2026-11-15）/ tag | `git cat-file -p v1.1.0` → 对象 `341f0f7` → commit `624db37`；`taggerdate=2026-11-15T14:36:16+08:00` | A |
 | 附件 49 文件 / 282,986 B / SHA256 | `(tar -tf dist\dsh-context-governance-1.1.0-rc.19.zip \| Measure-Object).Count` → `49`；`(Get-Item …).Length` → `282986`；`(Get-FileHash … -Algorithm SHA256).Hash` → `A3AAD8CD…C02F9846`（全文见 [Runbook](docs/插件安装升级-Runbook.md) §8.1） | A |
-| `private`：1.1.0 时为 `"private": true`；1.1.1 起已去 `private`（可发布 npm；是否已上架以 registry 为准） | `packages/dsh-context-governance/package.json:4`（现为 `"license": "MIT"`；`git show v1.1.0:packages/dsh-context-governance/package.json` 同行为 `"private": true`） | A |
+| `private`：1.1.0 时为 `"private": true`；1.1.1 起已去 `private`；1.1.2 起彻底退出 npm、不发布（唯一分发 GitHub Releases） | `packages/dsh-context-governance/package.json:4`（现为 `"license": "MIT"`；`git show v1.1.0:packages/dsh-context-governance/package.json` 同行为 `"private": true`） | A |
 | MIT / Copyright | `packages/dsh-context-governance/LICENSE:1`、`:3` | A |
 | Windows 实测；macOS / Linux 未验 | 无真机取数行（本机为 Windows 11）（**需真机**） | C |
 | CP5 任务形态未真机覆盖；第二个 `DSH_HOME` 未覆盖 | 无取数行，靠离线等价覆盖（**需真机**） | C |

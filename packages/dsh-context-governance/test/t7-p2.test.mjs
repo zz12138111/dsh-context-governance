@@ -236,11 +236,12 @@ test('P3-1：commands 晚挂载时 /cg status 重试一次后注册成功', asyn
   }
 });
 
-test('P2-1：reinjection.maxFailures 接进配置（默认 3、夹取 1–20），配置 2 时行为随之为 2', async () => {
+test('1.1.2 废弃配置兼容：reinjection.maxFailures / protection.rebuild.enabled 仍被接受但无效果，旧配置可加载且零自动回注', async () => {
+  // schema/归一化仍接受这两个旧键（不破坏既有 profile）；它们不再传给 guard、不影响行为。
   assert.equal(resolveConfig({}).reinjection.maxFailures, 3);
   assert.equal(resolveConfig({ reinjection: { maxFailures: 2 } }).reinjection.maxFailures, 2);
-  assert.equal(resolveConfig({ reinjection: { maxFailures: 0 } }).reinjection.maxFailures, 1);
-  assert.equal(resolveConfig({ reinjection: { maxFailures: 99 } }).reinjection.maxFailures, 20);
+  assert.equal(resolveConfig({ protection: { rebuild: { enabled: false } } }).protection.rebuild.enabled, false);
+  assert.doesNotThrow(() => resolveConfig({ reinjection: { maxFailures: 0 }, protection: { rebuild: { enabled: false } } }));
   assert.throws(() => resolveConfig({ reinjection: { maxFailures: 'x' } }), /maxFailures/);
 
   const rootDir = await tempDir();
@@ -258,34 +259,41 @@ test('P2-1：reinjection.maxFailures 接进配置（默认 3、夹取 1–20）�
       projectRoot: rootDir,
       project: 'test-project',
       compression: { enabled: true, hostVersion: '0.2.1-rc.3', backendVersion: '' },
+      // 形如现网旧 profile：两键都在，必须可加载但不产生任何回注/rebuild/停写效果。
       reinjection: { maxFailures: 2 },
+      protection: { rebuild: { enabled: false } },
     });
     const handler = handlers.find((item) => item.event === 'session/event').handler;
-    for (const compactionId of ['cmp-a', 'cmp-b']) {
-      const built = buildCompaction({ compactionId, before: healthyMessages(), summary: FIVE_SECTION_SUMMARY, start: 2, end: 11 });
-      const bySeq = new Map(built.events.map((event) => [event.seq, event]));
-      const session = {
-        id: 'session-cfg',
-        cwd: rootDir,
-        header: { id: 'session-cfg', cwd: rootDir },
-        surface: { nodes: [...built.session.surface.nodes] },
-        eventAt: (seq) => bySeq.get(seq),
-        append: () => { throw new Error('append rejected'); },
-      };
-      handler(session, built.events.find((event) => event.type === 'compaction/start'));
-      handler(session, built.events.find((event) => event.type === 'compaction/summary'));
-      handler(session, built.events.find((event) => event.type === 'user/message' && event.data.source.kind === 'compact-checkpoint'));
-      session.surface.nodes = [...built.postSurface];
-      handler(session, built.events.find((event) => event.type === 'compaction/end'));
-      await new Promise((resolve) => setImmediate(resolve));
-      await new Promise((resolve) => setImmediate(resolve));
+    const built = buildCompaction({ compactionId: 'cmp-cfg', before: healthyMessages(), summary: FIVE_SECTION_SUMMARY, start: 2, end: 11 });
+    const bySeq = new Map(built.events.map((event) => [event.seq, event]));
+    let appendCalls = 0;
+    const session = {
+      id: 'session-cfg',
+      cwd: rootDir,
+      header: { id: 'session-cfg', cwd: rootDir },
+      surface: { nodes: [...built.session.surface.nodes] },
+      eventAt: (seq) => bySeq.get(seq),
+      append: () => { appendCalls += 1; throw new Error('append must not be called by auto-reinjection'); },
+    };
+    handler(session, built.events.find((event) => event.type === 'compaction/start'));
+    handler(session, built.events.find((event) => event.type === 'compaction/summary'));
+    handler(session, built.events.find((event) => event.type === 'user/message' && event.data.source.kind === 'compact-checkpoint'));
+    session.surface.nodes = [...built.postSurface];
+    handler(session, built.events.find((event) => event.type === 'compaction/end'));
+    const auditPath = path.join(rootDir, 'memory', 'governance', 'audit.jsonl');
+    const deadline = Date.now() + 2000;
+    let audit = [];
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      audit = (await fs.readFile(auditPath, 'utf8').catch(() => '')).split('\n').filter(Boolean).map((line) => JSON.parse(line));
+      if (audit.some((entry) => entry.event === 'compaction-cost')) break;
     }
-    const audit = (await fs.readFile(path.join(rootDir, 'memory', 'governance', 'audit.jsonl'), 'utf8'))
-      .split('\n').filter(Boolean).map((line) => JSON.parse(line));
-    const failed = audit.find((entry) => entry.event === 'reinjection-failed');
-    assert.ok(failed, '应有 reinjection-failed');
-    assert.ok(audit.some((entry) => entry.event === 'reinjection-degraded'),
-      'maxFailures=2 应在第 2 次失败后降级（而不是默认 3）');
+    assert.equal(appendCalls, 0, '废弃配置不得恢复回注/重建 append');
+    assert.ok(audit.some((entry) => entry.event === 'protection-write'), '保护写入照常（废弃键无停写效果）');
+    assert.ok(audit.some((entry) => entry.event === 'protection-materialized'), '保护物化照常');
+    assert.equal(audit.some((entry) => /^reinjection/.test(entry.event)), false);
+    assert.equal(audit.some((entry) => /^surface-rebuild/.test(entry.event)), false);
+    assert.equal(audit.some((entry) => entry.event === 'protection-write-skipped'), false);
   } finally {
     for (const dispose of disposers) await dispose();
     await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});

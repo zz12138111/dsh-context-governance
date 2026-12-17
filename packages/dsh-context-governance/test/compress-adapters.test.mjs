@@ -4,7 +4,6 @@ import test from 'node:test';
 import {
   ADAPTER_KINDS,
   AdapterContractError,
-  DECLARED_UNVERIFIED_HOST,
   DEFAULT_MATRIX,
   applySummaryObservation,
   classifySummaryText,
@@ -75,14 +74,17 @@ test('校验器拒绝缺字段/非法枚举', () => {
   assert.doesNotThrow(() => validateAdapter(good));
 });
 
-test('宿主矩阵按双区间：0.2.1 线与 0.2.2-rc.3 线通过；0.2.2-rc.1/rc.2、0.1.9、0.3.0 线拒绝', () => {
+test('宿主矩阵按三区间：0.2.1 / 0.2.2-rc.3 / 0.3.x 通过；0.2.2-rc.1/rc.2、0.1.9、0.4.0 线拒绝', () => {
   // 单区间按 npm 语义判不了 0.2.2-rc.3（prerelease 同 [major,minor,patch] 才参与），故矩阵必须两段。
   assert.equal(satisfiesRange('0.2.2-rc.3', '>=0.2.1-rc.2 <0.2.2-0'), false);
   assert.equal(compareSemver('0.2.2-rc.3', '0.2.2-0'), 1);
   assert.equal(compareSemver('0.2.1-rc.3', '0.2.1-rc.2'), 1);
   assert.equal(compareSemver('0.2.1', '0.2.1-rc.4'), 1);
 
-  const hostIn = ['0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2'];
+  const hostIn = [
+    '0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2',
+    '0.3.0-0', '0.3.0-rc.0', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0', '0.3.2',
+  ];
   for (const hostVersion of hostIn) {
     const adapter = runSelfCheck({
       adapter: detectAdapter({ compaction: new ContextZipEngine(), hostVersion, backendVersion: '0.1.10' }),
@@ -97,7 +99,7 @@ test('宿主矩阵按双区间：0.2.1 线与 0.2.2-rc.3 线通过；0.2.2-rc.1/
     );
   }
 
-  const hostOut = ['0.2.2-rc.1', '0.2.2-rc.2', '0.1.9', '0.3.0-rc.1', '0.3.0'];
+  const hostOut = ['0.2.2-rc.1', '0.2.2-rc.2', '0.1.9', '0.4.0-0', '0.4.0'];
   for (const hostVersion of hostOut) {
     const adapter = runSelfCheck({
       adapter: detectAdapter({ compaction: new ContextZipEngine(), hostVersion, backendVersion: '0.1.10' }),
@@ -113,16 +115,18 @@ test('宿主矩阵按双区间：0.2.1 线与 0.2.2-rc.3 线通过；0.2.2-rc.1/
   }
 });
 
-test('C1 区间单一真源：engines.dsh === [...DEFAULT_MATRIX.host, DECLARED_UNVERIFIED_HOST].join(" || ")（恒等式，不喂 satisfiesRange）', async () => {
+test('C1 区间单一真源：engines.dsh === DEFAULT_MATRIX.host.join(" || ")（恒等式，不喂 satisfiesRange）', async () => {
   const { readFile } = await import('node:fs/promises');
   const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
   // 恒等式（逐段拼接、顺序固定）：不是"包含"，否则多登记一段也会绿。
-  assert.equal(manifest.engines.dsh, [...DEFAULT_MATRIX.host, DECLARED_UNVERIFIED_HOST].join(' || '));
-  // 实测证据集的长度是"强制提交点"：0.3.x 验证完成时才允许 2→3（并删 DECLARED），diff 可见。
-  assert.equal(DEFAULT_MATRIX.host.length, 2);
-  // 两源语义不相交：DECLARED 不得出现在实测证据集里。
-  // 防"验证完成把 0.3.x 加进 host 却忘删 DECLARED"→ engines 出现重复段、C1 仍绿而文档仍说未验证（把已验证当未验证）。
-  assert.equal(DEFAULT_MATRIX.host.includes(DECLARED_UNVERIFIED_HOST), false);
+  assert.equal(manifest.engines.dsh, DEFAULT_MATRIX.host.join(' || '));
+  // 0.3.x 已转正：矩阵 3 段，与 engines 逐段一一对应；旧 DECLARED 概念已退役。
+  assert.equal(DEFAULT_MATRIX.host.length, 3);
+  assert.deepEqual([...DEFAULT_MATRIX.host], [
+    '>=0.2.1-rc.2 <0.2.2-0',
+    '>=0.2.2-rc.3 <0.3.0-0',
+    '>=0.3.0-0 <0.4.0-0',
+  ]);
   // 引擎串含 `||`，不得喂给 satisfiesRange（其不支持 `||`，会恒 false）。
   assert.equal(satisfiesRange('0.2.2-rc.3', manifest.engines.dsh), false);
   assert.equal(satisfiesRange('0.2.2-rc.3', DEFAULT_MATRIX.host[1]), true);
@@ -132,20 +136,36 @@ test('C1 区间单一真源：engines.dsh === [...DEFAULT_MATRIX.host, DECLARED_
   assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
 });
 
-test('0.3.x：engines 已声明但运行时仍出矩阵 → host-version fail → observe-only（不是 full，不得写"已适配"）', () => {
-  const adapter = runSelfCheck({
-    adapter: detectAdapter({ compaction: new ContextZipEngine(), hostVersion: '0.3.2', backendVersion: '0.1.10' }),
+test('0.3.x 转正：rc.3 在矩阵内且不再出 host-version 错；adapter none → event-level；受支持 provider 按现行判定可进 full', () => {
+  const none = detectAdapter({ compaction: null, hostVersion: '0.3.0-rc.3' });
+  const noneChecked = runSelfCheck({ adapter: none, eventApi: true, matrix: DEFAULT_MATRIX });
+  assert.equal(noneChecked.kind, 'none');
+  assert.equal(noneChecked.matrix.host, 'in');
+  assert.equal(noneChecked.selfCheck.checks.find((check) => check.id === 'host-version').status, 'pass');
+  assert.ok(!detectConflicts({ adapter: noneChecked }).some((conflict) => conflict.code === 'host-version-out-of-matrix'));
+  assert.equal(selectMode({ adapter: noneChecked, eventApi: true }).mode, 'event-level');
+
+  for (const hostVersion of ['0.3.0-rc.3', '0.3.0', '0.3.2']) {
+    const basic = runSelfCheck({
+      adapter: detectAdapter({ compaction: new BasicCompactionEngine(), hostVersion }),
+      eventApi: true,
+      matrix: DEFAULT_MATRIX,
+    });
+    assert.equal(basic.matrix.host, 'in', hostVersion);
+    assert.equal(basic.selfCheck.state, 'pending', hostVersion);
+    assert.ok(!detectConflicts({ adapter: basic }).some((conflict) => conflict.code === 'host-version-out-of-matrix'));
+    assert.equal(selectMode({ adapter: basic, eventApi: true }).mode, 'full', hostVersion);
+  }
+
+  const out = runSelfCheck({
+    adapter: detectAdapter({ compaction: new BasicCompactionEngine(), hostVersion: '0.4.0' }),
     eventApi: true,
     matrix: DEFAULT_MATRIX,
   });
-  assert.equal(adapter.matrix.host, 'out');
-  assert.equal(adapter.selfCheck.state, 'fail');
-  const conflicts = detectConflicts({ adapter });
-  assert.ok(
-    conflicts.some((conflict) => conflict.code === 'host-version-out-of-matrix' && conflict.severity === 'error'),
-    '0.3.x 必须出 host-version-out-of-matrix(error)',
-  );
-  assert.equal(selectMode({ adapter, eventApi: true }).mode, 'observe-only');
+  assert.equal(out.matrix.host, 'out');
+  assert.equal(out.selfCheck.state, 'fail');
+  assert.ok(detectConflicts({ adapter: out }).some((conflict) => conflict.code === 'host-version-out-of-matrix' && conflict.severity === 'error'));
+  assert.equal(selectMode({ adapter: out, eventApi: true }).mode, 'observe-only');
 });
 
 test('context-zip backend=unknown：只告警，不把自检判死', () => {
@@ -178,7 +198,7 @@ test('自检：矩阵内通过、版本出矩阵失败、事件面缺失失败',
   assert.equal(noEvents.selfCheck.state, 'fail');
 
   const badHost = runSelfCheck({
-    adapter: detectAdapter({ compaction: new BasicCompactionEngine(), hostVersion: '0.3.0' }),
+    adapter: detectAdapter({ compaction: new BasicCompactionEngine(), hostVersion: '0.4.0' }),
     eventApi: true,
     matrix: DEFAULT_MATRIX,
   });

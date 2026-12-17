@@ -110,12 +110,13 @@ test('0.2.2 P3-1 回归：attempt 对 G2-B 真实文案返回 busy 而非 failed
   assert.deepEqual(result, { accepted: false, reason: EARLY_SKIP_REASONS.BUSY });
 });
 
-test('0.2.2 升级判据：protection 失败不升级，compaction 失败/回注失败才升级', () => {
-  assert.equal(shouldEscalateEarly({ compaction: 'committed', protection: 'failed', reinjected: true }), false);
-  assert.equal(shouldEscalateEarly({ compaction: 'committed', protection: 'ok', reinjected: true }), false);
-  assert.equal(shouldEscalateEarly({ compaction: 'skipped', protection: 'failed', reinjected: true }), false);
-  assert.equal(shouldEscalateEarly({ compaction: 'failed', protection: 'ok', reinjected: true }), true);
-  assert.equal(shouldEscalateEarly({ compaction: 'committed', protection: 'ok', reinjected: false }), true);
+test('1.1.2 零自动回注升级判据：只有 compaction=failed 才升级；protection/旧 reinjected 字段不影响', () => {
+  assert.equal(shouldEscalateEarly({ compaction: 'committed', protection: 'failed' }), false);
+  assert.equal(shouldEscalateEarly({ compaction: 'committed', protection: 'ok' }), false);
+  assert.equal(shouldEscalateEarly({ compaction: 'skipped', protection: 'failed' }), false);
+  assert.equal(shouldEscalateEarly({ compaction: 'failed', protection: 'ok' }), true);
+  // 旧调用即使带 reinjected:false，也不再有「回注失败」可升级（字段被忽略）。
+  assert.equal(shouldEscalateEarly({ compaction: 'committed', protection: 'ok', reinjected: false }), false);
 });
 
 test('0.2.2 P3-1 第二句：同步 busy 文案 already has active work → busy（无 idle/code）', async () => {

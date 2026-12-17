@@ -44,6 +44,87 @@ import {
   serializeTopicFile,
 } from './entry-format.js';
 
+export const PROTECTION_KINDS = Object.freeze([
+  'latest-user',
+  'rules',
+  'batch',
+  'rollback',
+  'unpaired-calls',
+]);
+const PROTECTION_KIND_TYPES = Object.freeze({
+  'latest-user': 'fact',
+  rules: 'criterion',
+  batch: 'progress',
+  rollback: 'anchor',
+  'unpaired-calls': 'fact',
+});
+const PROTECTION_ID_RE = /^MEM-\d{8}-(\d{3,})$/;
+const MAX_PROTECTION_KINDS = 20000;
+const MAX_PROTECTION_KINDS_BYTES = 1024 * 1024;
+const MAX_ORDINARY_IDS = 100000;
+const MAX_ORDINARY_IDS_BYTES = 4 * 1024 * 1024;
+
+function isProtectionKind(value) {
+  return typeof value === 'string' && PROTECTION_KINDS.includes(value);
+}
+
+function isProtectionRangeId(id) {
+  if (typeof id !== 'string' || id.length > 64) return false;
+  const match = PROTECTION_ID_RE.exec(id);
+  return match !== null && Number(match[1]) >= PROTECTION_ID_FLOOR;
+}
+
+/** 旧保护条的类别只作兼容推断；新条由 sidecar/显式 kind 提供，不靠标题兜底写入。 */
+function protectionKindFromTitle(title) {
+  const text = String(title ?? '').trim();
+  if (text.startsWith('最新用户消息') || text.startsWith('最后用户消息：')) return 'latest-user';
+  if (text.startsWith('规则在场：') || text === '规则注入在场') return 'rules';
+  if (text.startsWith('批次 STATE：') || text.startsWith('批次进度：') || text === '批次进度') return 'batch';
+  if (text.startsWith('回滚点：') || text.startsWith('回滚点（见 source）')) return 'rollback';
+  if (text.startsWith('未闭合工具调用：') || text === '未闭合工具调用') return 'unpaired-calls';
+  return null;
+}
+
+/**
+ * 有界旧条推断（仅无 provenance 的旧根首迁或 rollback 期无标签真实保护条）：
+ * 字段结构本身不能证明来源——普通 writer=rule 也可通过公开入参凑齐这些字段（O1）。
+ * 因此经普通 create/update/supersede 写入保护 ID 区间的条目必须进 `.ordinary-ids` 负向台账，
+ * 结构推断只对不在负向台账、且在有界迁移窗口中（watermark/状态）的条目适用；无法证明时宁 fail。
+ */
+function inferLegacyProtectionKind(entry, watermark = null) {
+  if (entry === null || typeof entry !== 'object' || !isProtectionRangeId(entry.id)) return null;
+  if (entry.writer !== 'rule' || entry.risk !== 'low' || entry.confidence !== 0.5) return null;
+  if (typeof entry.evidence !== 'string' || !entry.evidence.startsWith('compaction:')) return null;
+  if (entry.status === 'active') {
+    const created = Date.parse(entry.createdAt);
+    const updated = Date.parse(entry.updatedAt);
+    if (!Number.isFinite(created) || !Number.isFinite(updated) || !(updated > created)) return null;
+  } else if (entry.status !== 'proposed') {
+    return null;
+  }
+  const kind = protectionKindFromTitle(entry.title);
+  if (kind === null || PROTECTION_KIND_TYPES[kind] !== entry.type) return null;
+  if (watermark !== null) {
+    const match = PROTECTION_ID_RE.exec(entry.id);
+    const date = entry.id.slice(4, 12);
+    const max = watermark.get(date);
+    if (!Number.isInteger(max) || match === null || Number(match[1]) > max) return null;
+  }
+  return kind;
+}
+
+/** A positively labeled target is writable through ordinary update only when it still has protection-chain provenance. */
+function isProtectionChainRecord(entry, kind) {
+  return entry !== null && typeof entry === 'object'
+    && entry.writer === 'rule'
+    && entry.risk === 'low'
+    && entry.confidence === 0.5
+    && typeof entry.evidence === 'string'
+    && entry.evidence.startsWith('compaction:')
+    && isProtectionKind(kind)
+    && PROTECTION_KIND_TYPES[kind] === entry.type;
+}
+
 export const DEFAULT_MEMORY_DIR = path.join('.dsh', 'memory');
 export const INDEX_FILE_NAME = 'MEMORY.md';
 export const TOPICS_DIR_NAME = 'topics';
@@ -107,6 +188,25 @@ export class MemoryStore {
   #entries = new Map();
   #protectionEntries = new Map();
   #journalEntries = new Map(); // cycleKey -> entry[]
+  /** Per-cycle single-flight guard for materializeProtection; concurrent callers wait without re-consuming. */
+  #materializeInFlight = new Map();
+  /**
+   * G2 sidecar: protection/.entry-kinds (hidden, non-topics). 1.1.1 only parses fixed META_KEYS
+   * in topics/*.md and ignores this hidden file, so rollback can still read/write the memory root.
+   * Only { MEM-id: kind } labels are stored here; no message or memory body text.
+   */
+  #protectionKinds = new Map();
+  /**
+   * Negative provenance ledger: protection-range IDs written/updated through the ordinary
+   * create/update/supersede paths (never protectSync). Structural legacy inference must skip them.
+   * Hidden local metadata (protection/.ordinary-ids, non-json), ignored by 1.1.1.
+   */
+  #ordinaryIds = new Set();
+  /** False when the negative ledger is missing/corrupt beside an existing positive ledger, etc. Fail closed without overwriting it. */
+  #ordinaryLedgerWritable = true;
+  /** Ordinary protection-range IDs observed while the main negative ledger was unavailable; merged back once it is healthy. */
+  #pendingOrdinaryIds = new Set();
+  #pendingLedgerWritable = true;
   /** D-MGMT-023：保护条 id 持久高水位（date → 已分配最大序号），防止同日 id 复用。 */
   #idWatermark = new Map();
   #files = new Map(); // rel -> { type, hash, stamp, source: 'file' | 'backup' }
@@ -202,8 +302,16 @@ export class MemoryStore {
       }
     }
 
+    let provenance = null;
     try {
       await store.#loadAll();
+      provenance = await store.#loadProtectionProvenance();
+      for (const entry of store.#entries.values()) {
+        store.#annotateProtectionEntry(entry, {
+          allowStructureInference: provenance.allowStructureInference,
+          watermark: provenance.watermark,
+        });
+      }
       await store.#loadProtectionJournals();
       // D-MGMT-023：重启后从磁盘高水位续号（并与已加载条目/journal 取并集）。
       store.#loadIdWatermark();
@@ -212,6 +320,13 @@ export class MemoryStore {
         `load-failed:${error?.code ?? 'ERR'}`,
         `memory load failed: ${error.message}`,
       );
+    }
+    store.#ordinaryLedgerWritable = provenance?.ordinaryWritable === true;
+    store.#pendingLedgerWritable = provenance?.pendingWritable === true;
+    if (!store.#readOnly) {
+      if (provenance?.writeKinds === true || store.#protectionKinds.size > 0) store.#persistProtectionKinds();
+      if (provenance?.writeOrdinary === true && store.#ordinaryLedgerWritable) store.#persistOrdinaryIds();
+      store.#mergePendingOrdinaryLedger();
     }
     if (!store.#readOnly) {
       // 上次进程在“已落保护日志、未物化主题文件”之间崩溃时，启动补齐。
@@ -404,7 +519,12 @@ export class MemoryStore {
       used.add(id);
       // 1.0.3 准入（A 口径）：protectSync 是保护链路起点，坏条目在这里就挡住，
       // 绝不写进 journal（否则真机又只能靠"条目数变多"倒推）。
-      const entry = { ...draft, id, createdAt, updatedAt: createdAt };
+      // 生产 runtime 两路都显式传 built.meta.kind；仅兼容直接调用 store API 且未带 kind 的旧式保护项时按保护标题模式兜底。
+      const providedKind = item?.protectionKind;
+      const protectionKind = providedKind === undefined || providedKind === null || providedKind === ''
+        ? protectionKindFromTitle(draft.title)
+        : (isProtectionKind(providedKind) ? providedKind : null);
+      const entry = { ...draft, id, createdAt, updatedAt: createdAt, ...(protectionKind === null ? {} : { protectionKind }) };
       const admitted = this.#admitEntry(entry);
       if (admitted.ok !== true) {
         skipped += 1;
@@ -414,11 +534,22 @@ export class MemoryStore {
       // D-MGMT-023：同标题去重前移到 protectSync——被去重的条目仍进 journal（本周期回注不丢），
       // 但打 `deduped` 标记、只计入 `dedupedIds`，不再进 `ids`/`moved` 对账口径。
       const titleKey = normalizeTitleKey(draft.title);
-      const duplicate = titleKey !== ''
-        && (cycleTitles.has(titleKey) || this.#findRecentByTitle(draft.title) !== null);
+      // G2：deduped 保护条不落盘，但仍保留“等价既有条目”的 ID（供 coverage 判据识别已有保护记录）。
+      let dedupedInto = null;
+      if (titleKey !== '') {
+        if (cycleTitles.has(titleKey)) {
+          const earlier = entries.find((candidate) => normalizeTitleKey(candidate.title) === titleKey);
+          if (earlier !== undefined) dedupedInto = earlier.deduped === true ? (earlier.dedupedInto ?? earlier.id) : earlier.id;
+        } else {
+          const existing = this.#findRecentByTitle(draft.title, { preferProtection: true });
+          if (existing !== null) dedupedInto = existing.deduped === true ? (existing.dedupedInto ?? existing.id) : existing.id;
+        }
+      }
+      const duplicate = dedupedInto !== null;
       if (titleKey !== '') cycleTitles.add(titleKey);
       if (duplicate) {
         entry.deduped = true;
+        entry.dedupedInto = dedupedInto;
         dedupedIds.push(id);
       }
       entries.push(entry);
@@ -456,6 +587,15 @@ export class MemoryStore {
 
     this.#journalEntries.set(key, entries);
     for (const entry of entries) this.#protectionEntries.set(entry.id, entry);
+    let kindsChanged = false;
+    for (const entry of entries) {
+      if (entry.deduped === true || !isProtectionKind(entry.protectionKind)) continue;
+      this.#protectionKinds.set(entry.id, entry.protectionKind);
+      this.#ordinaryIds.delete(entry.id);
+      kindsChanged = true;
+    }
+    if (kindsChanged) this.#persistProtectionKinds();
+    if (this.#ordinaryLedgerWritable) this.#persistOrdinaryIds();
     // D-MGMT-023：分配完立刻落高水位，重启后从磁盘续号（即使本轮条目后续被去重/丢弃也不复用 id）。
     this.#persistIdWatermark();
     return entries.map(cloneEntry);
@@ -520,9 +660,376 @@ export class MemoryStore {
     return id;
   }
 
+  /** Ordinary IDs must avoid materialized entries, in-flight protection journal entries, positive labels and the protection watermark. */
+  #nextOrdinaryEntryId() {
+    const now = this.#now();
+    const date = localDateId(now);
+    const reserved = [
+      ...this.#entries.keys(),
+      ...this.#protectionEntries.keys(),
+      ...this.#protectionKinds.keys(),
+    ];
+    const watermark = this.#idWatermark.get(date);
+    if (Number.isInteger(watermark) && watermark > 0) {
+      reserved.push(`MEM-${date}-${String(watermark).padStart(3, '0')}`);
+    }
+    return nextEntryId(reserved, now);
+  }
+
   #journalPath(cycleKey) {
     const safe = cycleKey.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80);
     return path.join(this.#rootDir, PROTECTION_DIR_NAME, `${safe}-${hashText(cycleKey).slice(0, 8)}.json`);
+  }
+
+  #protectionKindsPath() {
+    return path.join(this.#rootDir, PROTECTION_DIR_NAME, '.entry-kinds');
+  }
+
+  #ordinaryIdsPath() {
+    return path.join(this.#rootDir, PROTECTION_DIR_NAME, '.ordinary-ids');
+  }
+
+  #pendingOrdinaryIdsPath() {
+    return path.join(this.#rootDir, PROTECTION_DIR_NAME, '.ordinary-ids.pending');
+  }
+
+  async #readProtectionKindsFile() {
+    let text;
+    try {
+      text = await fs.readFile(this.#protectionKindsPath(), 'utf8');
+    } catch (error) {
+      if (error?.code === 'ENOENT') return { missing: true, map: null };
+      return { missing: false, map: null, error: `read failed: ${error?.message ?? error}` };
+    }
+    if (Buffer.byteLength(text, 'utf8') > MAX_PROTECTION_KINDS_BYTES) {
+      return { missing: false, map: null, error: 'too large' };
+    }
+    let document;
+    try {
+      document = JSON.parse(text);
+    } catch (error) {
+      return { missing: false, map: null, error: `invalid JSON: ${error.message}` };
+    }
+    const kinds = document?.kinds;
+    if (document?.version !== 1 || kinds === null || typeof kinds !== 'object' || Array.isArray(kinds)) {
+      return { missing: false, map: null, error: 'unsupported shape' };
+    }
+    const map = new Map();
+    let accepted = 0;
+    let ignored = 0;
+    for (const [id, kind] of Object.entries(kinds)) {
+      if (accepted >= MAX_PROTECTION_KINDS || !isProtectionRangeId(id) || !isProtectionKind(kind)) {
+        ignored += 1;
+        continue;
+      }
+      map.set(id, kind);
+      accepted += 1;
+    }
+    return { missing: false, map, ignored };
+  }
+
+  async #readOrdinaryIdsFile(file = this.#ordinaryIdsPath()) {
+    let text;
+    try {
+      text = await fs.readFile(file, 'utf8');
+    } catch (error) {
+      if (error?.code === 'ENOENT') return { missing: true, ids: null };
+      return { missing: false, ids: null, error: `read failed: ${error?.message ?? error}` };
+    }
+    if (Buffer.byteLength(text, 'utf8') > MAX_ORDINARY_IDS_BYTES) {
+      return { missing: false, ids: null, error: 'too large' };
+    }
+    let document;
+    try {
+      document = JSON.parse(text);
+    } catch (error) {
+      return { missing: false, ids: null, error: `invalid JSON: ${error.message}` };
+    }
+    if (document?.version !== 1 || !Array.isArray(document.ids)) {
+      return { missing: false, ids: null, error: 'unsupported shape' };
+    }
+    const ids = new Set();
+    let ignored = 0;
+    for (const id of document.ids) {
+      if (ids.size >= MAX_ORDINARY_IDS || !isProtectionRangeId(id)) {
+        ignored += 1;
+        continue;
+      }
+      ids.add(id);
+    }
+    return { missing: false, ids, ignored };
+  }
+
+  async #readLegacyWatermark() {
+    let text;
+    try {
+      text = await fs.readFile(path.join(this.#rootDir, PROTECTION_DIR_NAME, '.id-watermark'), 'utf8');
+    } catch {
+      return null;
+    }
+    let document;
+    try {
+      document = JSON.parse(text);
+    } catch {
+      return null;
+    }
+    const dates = document?.dates;
+    if (document?.version !== 1 || dates === null || typeof dates !== 'object' || Array.isArray(dates)) return null;
+    const map = new Map();
+    for (const [date, max] of Object.entries(dates)) {
+      if (/^\d{8}$/.test(date) && Number.isInteger(max) && max >= PROTECTION_ID_FLOOR) map.set(date, max);
+    }
+    return map.size > 0 ? map : null;
+  }
+
+  /**
+   * Provenance gate for R2/O1:
+   * - positive sidecar labels (.entry-kinds) are explicit; negative ledger (.ordinary-ids) lists
+   *   protection-range IDs created/updated through ordinary APIs and excludes them from inference.
+   * - structured inference is only a bounded legacy migration/rollback path: it requires a valid
+   *   kind watermark and either a valid negative ledger or a truly old root with neither provenance
+   *   file. Missing/corrupt negative ledger fails closed for unlisted entries, but only in memory:
+   *   it never adds those entries to the negative ledger, so repairing the metadata can recover.
+   */
+  async #loadProtectionProvenance() {
+    this.#protectionKinds.clear();
+    this.#ordinaryIds.clear();
+    this.#pendingOrdinaryIds.clear();
+    const kindsFile = await this.#readProtectionKindsFile();
+    if (kindsFile.error !== undefined) {
+      this.#warnings.push(`protection kinds sidecar ignored (${kindsFile.error})`);
+    } else if (kindsFile.map !== null) {
+      for (const [id, kind] of kindsFile.map) this.#protectionKinds.set(id, kind);
+      if (kindsFile.ignored > 0) {
+        this.#warnings.push(`protection kinds sidecar: ignored ${kindsFile.ignored} invalid/overflow entr${kindsFile.ignored === 1 ? 'y' : 'ies'}`);
+      }
+    }
+    const ordinaryFile = await this.#readOrdinaryIdsFile();
+    if (ordinaryFile.error !== undefined) {
+      this.#warnings.push(`ordinary ids ledger ignored (${ordinaryFile.error})`);
+    } else if (ordinaryFile.ids !== null) {
+      for (const id of ordinaryFile.ids) this.#ordinaryIds.add(id);
+      if (ordinaryFile.ignored > 0) {
+        this.#warnings.push(`ordinary ids ledger: ignored ${ordinaryFile.ignored} invalid/overflow entr${ordinaryFile.ignored === 1 ? 'y' : 'ies'}`);
+      }
+    }
+    const pendingFile = await this.#readOrdinaryIdsFile(this.#pendingOrdinaryIdsPath());
+    if (pendingFile.error !== undefined) {
+      this.#warnings.push(`ordinary pending ids ledger ignored (${pendingFile.error})`);
+    } else if (pendingFile.ids !== null) {
+      for (const id of pendingFile.ids) {
+        this.#pendingOrdinaryIds.add(id);
+        this.#ordinaryIds.add(id);
+      }
+      if (pendingFile.ignored > 0) {
+        this.#warnings.push(`ordinary pending ids ledger: ignored ${pendingFile.ignored} invalid/overflow entr${pendingFile.ignored === 1 ? 'y' : 'ies'}`);
+      }
+    }
+    for (const id of this.#protectionKinds.keys()) this.#ordinaryIds.delete(id);
+    for (const id of this.#protectionKinds.keys()) this.#pendingOrdinaryIds.delete(id);
+    const watermark = await this.#readLegacyWatermark();
+    const kindsPresent = !kindsFile.missing;
+    const ordinaryPresent = !ordinaryFile.missing;
+    const pendingPresent = !pendingFile.missing;
+    const ordinaryUsable = ordinaryFile.ids !== null && (ordinaryFile.ignored ?? 0) === 0;
+    const pendingUsable = pendingFile.ids !== null ? (pendingFile.ignored ?? 0) === 0 : pendingFile.missing;
+    let allowStructureInference = false;
+    if (watermark !== null) {
+      if (ordinaryUsable && pendingUsable) allowStructureInference = true;
+      else if (!kindsPresent && !ordinaryPresent && !pendingPresent) allowStructureInference = true;
+    }
+    return {
+      allowStructureInference,
+      watermark,
+      writeKinds: kindsFile.missing || kindsFile.error !== undefined || (kindsFile.ignored ?? 0) > 0,
+      writeOrdinary: watermark !== null && kindsFile.missing && ordinaryFile.missing && pendingFile.missing,
+      ordinaryWritable: pendingUsable && (ordinaryUsable || (!ordinaryPresent && !kindsPresent)),
+      pendingWritable: pendingUsable,
+    };
+  }
+
+  #persistProtectionKinds() {
+    const directory = path.join(this.#rootDir, PROTECTION_DIR_NAME);
+    const file = this.#protectionKindsPath();
+    const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      fsSync.mkdirSync(directory, { recursive: true });
+      this.#guardContainment(file);
+      this.#guardContainment(temp);
+      const kinds = {};
+      for (const [id, kind] of [...this.#protectionKinds.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+        kinds[id] = kind;
+      }
+      fsSync.writeFileSync(temp, `${JSON.stringify({ version: 1, kinds }, null, 2)}\n`, 'utf8');
+      try {
+        fsSync.renameSync(temp, file);
+      } catch (error) {
+        try { fsSync.rmSync(temp, { force: true }); } catch { /* ignore cleanup failure */ }
+        throw error;
+      }
+    } catch (error) {
+      this.#warnings.push(`protection kinds sidecar could not be persisted: ${error?.message ?? error}`);
+    }
+  }
+
+  #persistOrdinaryIds() {
+    const directory = path.join(this.#rootDir, PROTECTION_DIR_NAME);
+    const file = this.#ordinaryIdsPath();
+    const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      fsSync.mkdirSync(directory, { recursive: true });
+      this.#guardContainment(file);
+      this.#guardContainment(temp);
+      const ids = [...this.#ordinaryIds].sort();
+      const payload = `${JSON.stringify({ version: 1, ids }, null, 2)}\n`;
+      if (ids.length > MAX_ORDINARY_IDS || Buffer.byteLength(payload, 'utf8') > MAX_ORDINARY_IDS_BYTES) {
+        this.#warnings.push('ordinary ids ledger exceeds load limits and was not persisted');
+        return false;
+      }
+      fsSync.writeFileSync(temp, payload, 'utf8');
+      try {
+        fsSync.renameSync(temp, file);
+      } catch (error) {
+        try { fsSync.rmSync(temp, { force: true }); } catch { /* ignore cleanup failure */ }
+        throw error;
+      }
+      return true;
+    } catch (error) {
+      this.#warnings.push(`ordinary ids ledger could not be persisted: ${error?.message ?? error}`);
+      return false;
+    }
+  }
+
+  #persistPendingOrdinaryIds() {
+    const directory = path.join(this.#rootDir, PROTECTION_DIR_NAME);
+    const file = this.#pendingOrdinaryIdsPath();
+    const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      fsSync.mkdirSync(directory, { recursive: true });
+      this.#guardContainment(file);
+      this.#guardContainment(temp);
+      const ids = [...this.#pendingOrdinaryIds].sort();
+      const payload = `${JSON.stringify({ version: 1, ids }, null, 2)}\n`;
+      if (ids.length > MAX_ORDINARY_IDS || Buffer.byteLength(payload, 'utf8') > MAX_ORDINARY_IDS_BYTES) {
+        this.#warnings.push('ordinary pending ids ledger exceeds load limits and was not persisted');
+        return false;
+      }
+      fsSync.writeFileSync(temp, payload, 'utf8');
+      try {
+        fsSync.renameSync(temp, file);
+      } catch (error) {
+        try { fsSync.rmSync(temp, { force: true }); } catch { /* ignore cleanup failure */ }
+        throw error;
+      }
+      return true;
+    } catch (error) {
+      this.#warnings.push(`ordinary pending ids ledger could not be persisted: ${error?.message ?? error}`);
+      return false;
+    }
+  }
+
+  /**
+   * Track an ordinary API write before the in-memory/topic commit.
+   * Healthy negative ledger: persist main before commit; a write failure falls back to pending,
+   * and if both fail the write is rejected before any entry/topic mutation.
+   * Fail-closed window: inferable entries persist to pending before commit, or reject the write.
+   */
+  #ensureOrdinaryProvenanceForWrite(entry, { allowProtectionTarget = false } = {}) {
+    const id = entry?.id;
+    if (!isProtectionRangeId(id)) return 'already';
+    if (this.#protectionKinds.has(id)) {
+      const kind = this.#protectionKinds.get(id);
+      if (allowProtectionTarget && isProtectionChainRecord(entry, kind)) return 'already';
+      throw new MemoryStoreError(
+        'PROTECTION_ID_COLLISION',
+        `ordinary write id ${id} collides with a positively labeled protection entry; refusing as collision rather than ordinary/already`,
+      );
+    }
+    if (this.#ordinaryLedgerWritable) {
+      if (this.#ordinaryIds.has(id)) return 'already';
+      this.#ordinaryIds.add(id);
+      if (this.#persistOrdinaryIds()) return 'persisted';
+      if (this.#pendingLedgerWritable) {
+        this.#pendingOrdinaryIds.add(id);
+        if (this.#persistPendingOrdinaryIds()) {
+          this.#warnings.push(`ordinary ids ledger write failed; recorded ${id} in protection/.ordinary-ids.pending for later merge`);
+          return 'pending-fallback';
+        }
+        this.#pendingOrdinaryIds.delete(id);
+      }
+      this.#ordinaryIds.delete(id);
+      throw new MemoryStoreError(
+        'ORDINARY_PROVENANCE_UNPERSISTED',
+        `could not persist ordinary id ${id} in main or pending ledger; ordinary write rejected`,
+      );
+    }
+    if (this.#pendingOrdinaryIds.has(id)) return 'already';
+    // Only entries that could currently pass legacy inference need durable pending provenance.
+    // Non-inferable ordinary writes stay in memory; a later update that makes them inferable is tracked then.
+    if (inferLegacyProtectionKind(entry) === null) {
+      this.#ordinaryIds.add(id);
+      return 'deferred';
+    }
+    if (!this.#pendingLedgerWritable) {
+      throw new MemoryStoreError(
+        'ORDINARY_PROVENANCE_UNAVAILABLE',
+        'ordinary write to the protection ID range is blocked while ordinary-id ledgers are unavailable; restore protection/.ordinary-ids and .id-watermark, then retry',
+      );
+    }
+    const hadOrdinary = this.#ordinaryIds.has(id);
+    this.#pendingOrdinaryIds.add(id);
+    this.#ordinaryIds.add(id);
+    if (!this.#persistPendingOrdinaryIds()) {
+      this.#pendingOrdinaryIds.delete(id);
+      if (!hadOrdinary) this.#ordinaryIds.delete(id);
+      throw new MemoryStoreError('ORDINARY_PROVENANCE_PENDING', `could not persist pending ordinary id ${id}; ordinary write rejected`);
+    }
+    this.#warnings.push(`ordinary ids ledger unavailable; recorded ${id} in protection/.ordinary-ids.pending for later merge`);
+    return 'pending';
+  }
+
+  /** Merge IDs recorded during a fail-closed window into a healthy negative ledger, then clear pending. */
+  #mergePendingOrdinaryLedger() {
+    if (!this.#ordinaryLedgerWritable || !this.#pendingLedgerWritable) return;
+    if (this.#pendingOrdinaryIds.size > 0) {
+      if (!this.#persistOrdinaryIds()) return;
+    }
+    try {
+      fsSync.rmSync(this.#pendingOrdinaryIdsPath(), { force: true });
+      this.#pendingOrdinaryIds.clear();
+    } catch (error) {
+      this.#warnings.push(`ordinary pending ids ledger cleanup failed: ${error?.message ?? error}`);
+    }
+  }
+
+  /** Register a validated kind on an in-memory entry only; topic serialization stays v1. */
+  #annotateProtectionEntry(entry, { allowStructureInference = false, watermark = null } = {}) {
+    if (entry === null || typeof entry !== 'object' || !isProtectionRangeId(entry.id)) {
+      if (entry !== null && typeof entry === 'object') delete entry.protectionKind;
+      return null;
+    }
+    let kind;
+    if (Object.hasOwn(entry, 'protectionKind')) {
+      // Explicit value (new journal): valid enum only; an invalid explicit value is never rescued by title inference.
+      kind = isProtectionKind(entry.protectionKind) ? entry.protectionKind : null;
+      if (kind === null) {
+        delete entry.protectionKind;
+        return null;
+      }
+    } else {
+      kind = this.#protectionKinds.get(entry.id) ?? null;
+      if (kind === null && allowStructureInference && !this.#ordinaryIds.has(entry.id)) {
+        kind = inferLegacyProtectionKind(entry, watermark);
+      }
+    }
+    if (kind === null) {
+      delete entry.protectionKind;
+      return null;
+    }
+    entry.protectionKind = kind;
+    this.#protectionKinds.set(entry.id, kind);
+    this.#ordinaryIds.delete(entry.id);
+    return kind;
   }
 
   /**
@@ -570,6 +1077,7 @@ export class MemoryStore {
           );
           continue;
         }
+        for (const entry of entries) this.#annotateProtectionEntry(entry, { allowStructureInference: true });
         this.#journalEntries.set(journal.cycleKey, entries);
         for (const entry of entries) this.#protectionEntries.set(entry.id, entry);
       } catch (error) {
@@ -611,6 +1119,40 @@ export class MemoryStore {
   async materializeProtection(cycleKey) {
     this.#assertOpen();
     const key = String(cycleKey);
+    for (;;) {
+      const running = this.#materializeInFlight.get(key);
+      if (running !== undefined) {
+        try {
+          await running;
+          return { moved: 0, ids: [], dedupedIds: [], dedupedInto: {}, skipped: 0, conflicts: [], alreadyMaterialized: [] };
+        } catch {
+          /* first attempt rejected; loop re-checks whether another waiter already became the retry leader */
+          continue;
+        }
+      }
+      const run = this.#materializeProtectionInner(key);
+      this.#materializeInFlight.set(key, run);
+      try {
+        return await run;
+      } finally {
+        if (this.#materializeInFlight.get(key) === run) this.#materializeInFlight.delete(key);
+      }
+    }
+  }
+
+  /** Identify the same protection record already materialized (crash-residual journal replay), distinct from a foreign same-ID owner. */
+  #isSameMaterializedProtection(owner, incoming) {
+    if (owner === null || typeof owner !== 'object' || incoming === null || typeof incoming !== 'object') return false;
+    if (owner.id !== incoming.id || owner.writer !== 'rule' || owner.risk !== 'low' || owner.confidence !== 0.5) return false;
+    if (owner.type !== incoming.type || owner.createdAt !== incoming.createdAt) return false;
+    // source/evidence are legally editable via update; only the stable protection-chain class is required here.
+    if (typeof owner.evidence !== 'string' || !owner.evidence.startsWith('compaction:')) return false;
+    const incomingKind = isProtectionKind(incoming.protectionKind) ? incoming.protectionKind : this.#protectionKinds.get(owner.id);
+    const ownerKind = this.#protectionKinds.get(owner.id) ?? (isProtectionKind(owner.protectionKind) ? owner.protectionKind : null);
+    return isProtectionKind(incomingKind) && ownerKind === incomingKind;
+  }
+
+  async #materializeProtectionInner(key) {
     const entries = this.#journalEntries.get(key);
     if (entries === undefined) return { moved: 0, ids: [] };
     // 1.0.3-B：过期 journal 不物化，直接归档到 protection/orphaned/（内容留给审计）。
@@ -622,22 +1164,48 @@ export class MemoryStore {
       return { moved: 0, ids: [], archived: archived.ok === true, expired: true };
     }
     const result = await this.#transact(() => {
+      const currentEntries = this.#journalEntries.get(key);
+      if (currentEntries === undefined) {
+        return {
+          dirty: new Set(),
+          value: { moved: 0, ids: [], dedupedIds: [], dedupedInto: {}, skipped: 0, conflicts: [], alreadyMaterialized: [], journalGone: true },
+        };
+      }
       const dirty = new Set();
       const ids = [];
       const deduped = [];
+      const dedupedInto = {};
+      const conflicts = [];
+      const alreadyMaterialized = [];
       let skipped = 0;
-      for (const entry of entries) {
+      for (const entry of currentEntries) {
         this.#protectionEntries.delete(entry.id);
         // D-MGMT-023：protectSync 已判定的同标题重复条不再参与落盘（只留在 journal 供回注）。
         if (entry.deduped === true) {
           deduped.push(entry.id);
+          if (typeof entry.dedupedInto === 'string' && entry.dedupedInto !== '') dedupedInto[entry.id] = entry.dedupedInto;
           continue;
         }
-        if (this.#entries.has(entry.id)) continue;
+        if (this.#entries.has(entry.id)) {
+          const owner = this.#entries.get(entry.id);
+          if (this.#isSameMaterializedProtection(owner, entry)) {
+            alreadyMaterialized.push(entry.id);
+            continue;
+          }
+          // Never silently drop a real protection record when an ordinary/materialized entry already owns this ID.
+          conflicts.push(entry.id);
+          skipped += 1;
+          this.#warnings.push(
+            `protection entry ${entry.id} conflicts with an existing materialized entry; not overwritten and not silently skipped`,
+          );
+          continue;
+        }
         // 兼容旧 journal（无 deduped 标记，1.0.3 之前写下的）：仍按同标题去重兜底，
         // 但这类旧条目会进 `dedupedIds`，由运行时对账审计暴露，不再冒充 moved。
-        if (this.#findRecentByTitle(entry.title, { pending: false }) !== null) {
+        const existing = this.#findRecentByTitle(entry.title, { pending: false, preferProtection: true });
+        if (existing !== null) {
           deduped.push(entry.id);
+          dedupedInto[entry.id] = existing.id;
           continue;
         }
         // 1.0.3 准入（A 口径）：物化前过 `#admitEntry`，它同时是保护链路**唯一**写 `#entries` 的地方。
@@ -651,10 +1219,41 @@ export class MemoryStore {
         dirty.add(entry.type);
       }
       if (skipped > 0) {
-        this.#warnings.push(`protection cycle ${key}: skipped ${skipped}/${entries.length} unreadable entries`);
+        this.#warnings.push(`protection cycle ${key}: skipped ${skipped}/${currentEntries.length} unreadable entries`);
       }
-      return { dirty, value: { moved: ids.length, ids, dedupedIds: deduped, skipped } };
+      return { dirty, value: { moved: ids.length, ids, dedupedIds: deduped, dedupedInto, skipped, conflicts, alreadyMaterialized } };
     });
+    if (result.journalGone === true) return result;
+    if (result.conflicts.length > 0) {
+      // Legacy collision cleanup: the materialized entry is the owner of the ID; the incoming protection journal is archived below.
+      for (const id of result.conflicts) {
+        const owner = this.#entries.get(id);
+        if (owner !== undefined) delete owner.protectionKind;
+        this.#protectionKinds.delete(id);
+        this.#ordinaryIds.add(id);
+      }
+      if (!this.#ordinaryLedgerWritable && this.#pendingLedgerWritable) {
+        let addedPendingConflict = false;
+        for (const id of result.conflicts) {
+          if (!this.#pendingOrdinaryIds.has(id)) {
+            this.#pendingOrdinaryIds.add(id);
+            addedPendingConflict = true;
+          }
+        }
+        if (addedPendingConflict && this.#persistPendingOrdinaryIds()) {
+          this.#warnings.push(`conflict owner id(s) ${result.conflicts.join(',')} recorded in protection/.ordinary-ids.pending until main ordinary ledger is healthy`);
+        }
+      }
+      this.#persistProtectionKinds();
+      if (this.#ordinaryLedgerWritable) this.#persistOrdinaryIds();
+      // Preserve the whole conflicting journal for audit/manual recovery; runtime sees moved < requested and audits missing.
+      const archived = await this.archiveProtection(key, { reason: 'materialize-id-conflict' });
+      if (archived.ok !== true) {
+        this.#warnings.push(`conflicting protection journal ${key} could not be archived: ${archived.reason ?? 'unknown'}`);
+        return { ...result, archived: false, archiveFailed: true };
+      }
+      return { ...result, archived: true, archiveFile: archived.file };
+    }
     try {
       await fs.rm(this.#journalPath(key), { force: true });
     } catch (error) {
@@ -716,7 +1315,7 @@ export class MemoryStore {
         return { ok: false, entries: entries?.length ?? 0, reason: String(error?.message ?? error).slice(0, 200) };
       }
       this.#forgetJournal(key);
-      return { ok: true, entries: entries?.length ?? 0, missing: true };
+      return { ok: false, entries: entries?.length ?? 0, missing: true, reason: 'source-journal-missing' };
     }
     const base = path.basename(source, '.json');
     let target = path.join(dir, `${base}.orphan.json`);
@@ -749,6 +1348,13 @@ export class MemoryStore {
     this.#readOnly = false;
     this.#readOnlyReason = null;
     await this.#loadAll();
+    const provenance = await this.#loadProtectionProvenance();
+    for (const entry of this.#entries.values()) {
+      this.#annotateProtectionEntry(entry, {
+        allowStructureInference: provenance.allowStructureInference,
+        watermark: provenance.watermark,
+      });
+    }
     await this.#loadProtectionJournals();
     this.#loadIdWatermark();
     if (this.#lock === null) {
@@ -761,6 +1367,13 @@ export class MemoryStore {
       }
     }
     if (!this.#readOnly) await this.probeWritable();
+    this.#ordinaryLedgerWritable = provenance.ordinaryWritable === true;
+    this.#pendingLedgerWritable = provenance.pendingWritable === true;
+    if (!this.#readOnly) {
+      if (provenance.writeKinds || this.#protectionKinds.size > 0) this.#persistProtectionKinds();
+      if (provenance.writeOrdinary === true && this.#ordinaryLedgerWritable) this.#persistOrdinaryIds();
+      this.#mergePendingOrdinaryLedger();
+    }
     return this;
   }
 
@@ -834,7 +1447,7 @@ export class MemoryStore {
    * D-MGMT-023：pending 默认含尚未物化的保护条（protectSync 用）；物化时只对已落盘条目比对
    * （pending:false），否则别的周期还在 pending 的同标题会把本周期条目误判成重复。
    */
-  #findRecentByTitle(title, { pending = true } = {}) {
+  #findRecentByTitle(title, { pending = true, preferProtection = false } = {}) {
     const windowDays = this.#dedupWindowDays;
     if (windowDays <= 0) return null;
     const key = normalizeTitleKey(title);
@@ -843,6 +1456,7 @@ export class MemoryStore {
     const windowMs = windowDays * 24 * 60 * 60 * 1000;
     const seen = new Set();
     const pool = pending ? [...this.#entries.values(), ...this.#protectionEntries.values()] : [...this.#entries.values()];
+    let ordinaryMatch = null;
     for (const entry of pool) {
       if (seen.has(entry.id)) continue;
       seen.add(entry.id);
@@ -852,9 +1466,13 @@ export class MemoryStore {
       // 1.0.3-B(5b)：同一指针被续写（前缀近似）也算同一条；只做全等会漏。
       if (!titleKeyMatches(key, normalizeTitleKey(entry.title))) continue;
       const created = Date.parse(entry.createdAt);
-      if (Number.isFinite(created) && nowMs - created <= windowMs) return entry;
+      if (Number.isFinite(created) && nowMs - created <= windowMs) {
+        if (!preferProtection) return entry;
+        if (isProtectionKind(entry.protectionKind) && !this.#ordinaryIds.has(entry.id)) return entry;
+        if (ordinaryMatch === null) ordinaryMatch = entry;
+      }
     }
-    return null;
+    return ordinaryMatch;
   }
 
   /** 1.0.3：proposed 超过 TTL 自动 expired（条款 2）；返回作废条数。 */
@@ -947,6 +1565,12 @@ export class MemoryStore {
     return entry === undefined ? null : cloneEntry(entry);
   }
 
+  /** G2 覆盖资格：只返回已物化（#entries）的条目，绝不回退未物化的 pending protection journal。 */
+  getMaterialized(id) {
+    const entry = this.#entries.get(String(id));
+    return entry === undefined ? null : cloneEntry(entry);
+  }
+
   /**
    * 查询。
    *
@@ -1009,8 +1633,9 @@ export class MemoryStore {
       // 1.0.3：同标题（归一化）在去重窗口内只保留 1 条，重复写入返回既有条目。
       const duplicate = this.#findRecentByTitle(draft.title);
       if (duplicate !== null) return { dirty: new Set(), value: cloneEntry(duplicate) };
-      const id = nextEntryId(this.#entries.keys(), this.#now());
+      const id = this.#nextOrdinaryEntryId();
       const entry = { ...draft, id };
+      this.#ensureOrdinaryProvenanceForWrite(entry);
       this.#entries.set(id, entry);
       return { dirty: new Set([entry.type]), value: cloneEntry(entry) };
     });
@@ -1028,6 +1653,7 @@ export class MemoryStore {
       }
       const dirty = new Set([entry.type]);
       if (next.type !== entry.type) dirty.add(next.type);
+      this.#ensureOrdinaryProvenanceForWrite(next, { allowProtectionTarget: true });
       this.#entries.set(entry.id, next);
       return { dirty, value: cloneEntry(next) };
     });
@@ -1073,8 +1699,9 @@ export class MemoryStore {
       if (draft.type !== old.type) {
         throw new MemoryStoreError('SUPERSEDE_TYPE', 'a replacement must keep the same type (same topic file)');
       }
-      const id = nextEntryId(this.#entries.keys(), this.#now());
+      const id = this.#nextOrdinaryEntryId();
       const created = { ...draft, id, supersedes: old.id };
+      this.#ensureOrdinaryProvenanceForWrite(created);
       const retired = {
         ...old,
         status: 'superseded',

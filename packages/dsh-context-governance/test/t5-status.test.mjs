@@ -76,7 +76,7 @@ async function flush() {
   for (let index = 0; index < 4; index += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
-test('/cg status：输出后端/模式/降级/记忆/上次压缩与回注/写盘 p50p95/审计', () => {
+test('/cg status：输出后端/模式/降级/记忆/上次压缩/写盘 p50p95/审计；1.1.2 不再显示回注能力/计数', () => {
   const guard = {
     status: {
       mode: 'full',
@@ -141,7 +141,9 @@ test('/cg status：输出后端/模式/降级/记忆/上次压缩与回注/写�
     assert.match(result.text, /mode=full adapter=context-zip/);
     assert.match(result.text, /p50=1ms p95=4ms max=5ms/);
     assert.match(result.text, /last-compaction: id=12345678 manual=false compaction=committed protection=ok/);
-    assert.match(result.text, /last-reinjection: status=injected seq=200 lines=3/);
+    assert.equal(result.text.includes('last-reinjection'), false);
+    assert.equal(/reinjections=|reinjection=/.test(result.text), false);
+    assert.match(result.text, /protection: writes=3 writeFailures=0 pendingJournals=0/);
     assert.match(result.text, /memory: project=demo/);
     assert.match(result.text, /audit: file=D:\/demo\/memory\/audit\.jsonl max=8388608 size=1234 rotations=2 recentFailures=reinjection-failed/);
     assert.match(result.text, /conflicts: host-version-unverified\(warning\)/);

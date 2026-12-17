@@ -103,7 +103,7 @@
 - `early-start-timeout` / `early-start-reused` / `early-start-missing`：预写 journal 的三态（超时只标 unknown、复用、缺失）；
 - `early-armed` / `early-disarmed`：会话内开关留痕。
 
-`early-forced` 写入前会等本 cycle 的完整报告（保护校验 + 回注结果已写回），上限 `EARLY_REPORT_WAIT_MS`（唯一定义点在 `src/compress/runtime.js:55`，当前 60000ms）；超窗时审计写 `unknown` 并登记待回填，迟到报告再追加 `early-forced-reconciled`。
+`early-forced` 写入前会等本 cycle 的完整报告（保护校验/成本结果已写回；1.1.2 起无自动回注结果），上限 `EARLY_REPORT_WAIT_MS`（唯一定义点在 `src/compress/runtime.js:55`，当前 60000ms）；超窗时审计写 `unknown` 并登记待回填，迟到报告再追加 `early-forced-reconciled`。
 
 ## 7. 已知限制
 

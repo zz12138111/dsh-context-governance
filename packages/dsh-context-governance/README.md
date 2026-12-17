@@ -1,30 +1,30 @@
 # dsh-context-governance
 
-上下文治理插件（DSH / DeepSeek Harness）。M1 目标：**压缩前后不断线**——**会话指针**（`MEM-<session>-…` → 文件路径:行号）存用户级，正文留在人工文件，压缩后只回注 ID/状态/指针，详情按需取。
+上下文治理插件（DSH / DeepSeek Harness）。M1 目标：**压缩前写会话记忆**——**会话指针**（`MEM-<session>-…` → 文件路径:行号）存用户级，正文留在人工文件；1.1.2 起压缩后**不再自动回注**，需要时由模型用 `mem_*` 主动查询。
 
 > 版本：**以 `package.json` 为唯一来源**（启动行/审计里的 version 由运行时读取）；下一行是**最近一次已发布**的快照，不随代码自动更新。
-> 当前已发布：**v1.1.0**（2026-11-15，tag `v1.1.0`；包面锚 `52e5fe8`，49 文件 / 282,986 B / SHA256 `A3AAD8CD…F9846`）。**全量测试以最新报告为准**；**新会话 header 默认开启**（`/cg header off` 或配置 `memoryHeader.enabled=false` 可关）。
+> 当前已发布：**v1.1.1**（tag commit `266723f6c5a6398c953a57303d7a89d220ca959f`；附件 `dsh-context-governance-1.1.1.zip`，50 文件 / 295,595 B / SHA256 `EB11FC51B051B4F7D9702AF7440B83BAFDC51468ED0F90DDCC517DE8E7F5BB9F`，含 `install.ps1`）。**全量测试以最新报告为准**；**新会话 header 默认开启**（`/cg header off` 或配置 `memoryHeader.enabled=false` 可关）。
 > 安装（约 30 秒）：本包目录内 `install.ps1`（仓库内 `packages/dsh-context-governance/install.ps1`；幂等；`-Uninstall` 卸载；`-PluginDir` 支持解压包）。**自 1.1.1 起该脚本纳入发布面**（`package.json` 的 `files` 已含），**1.1.0 及更早的 Release zip 不含它**；拿到不含脚本的旧包时，从仓库下载 `packages/dsh-context-governance/install.ps1` 后运行 `pwsh -File install.ps1 -PluginDir <解压目录>`；或按 Runbook 手动安装。
-> **宿主兼容边界**（1.1.0 起双区间；1.1.2 起第三段为已声明未验证）：`engines.dsh = ">=0.2.1-rc.2 <0.2.2-0 || >=0.2.2-rc.3 <0.3.0-0 || >=0.3.0-0 <0.4.0-0"`。前两段与 `DEFAULT_MATRIX.host`（**实测证据集**）字面一致；第三段 **`0.3.x 未在本机验证`**（不写「已适配」）——0.3.x 运行时按 `observe-only` 降级。0.2.1 线**实测到 0.2.1-rc.3**；0.2.2 线以 **`0.2.2-rc.3` 为下界**声明、由宿主升级窗口验证（见 `docs/1.1.0-发布说明-草稿.md`）。
+> **宿主兼容边界**（1.1.2 起三段与 `DEFAULT_MATRIX.host` 同值）：`engines.dsh = ">=0.2.1-rc.2 <0.2.2-0 || >=0.2.2-rc.3 <0.3.0-0 || >=0.3.0-0 <0.4.0-0"`。0.3.x 已转正：**event-level 已实跑（基线 `0.3.0-rc.3`；rc.2 仅加载证据）**，受支持 provider 按现行判定可进 full，但 **full 未在 0.3.x 实测、不宣称**。0.2.1 线**实测到 0.2.1-rc.3**；0.2.2 线以 **`0.2.2-rc.3` 为下界**声明。
 > **设置页 / 输入框入口（1.1.0 D2）**：输入框下方统计行新增「压 65%」chip；点开气泡后**打开即聚焦并全选**、大号当前生效值 + 来源层/生命周期/写入层三行、数字输入（`%` 单位，自动清洗全角/空格/百分号）、失焦或保存才校验、成功显示「已保存」、可「恢复默认」（值来自快照 `defaultAt`，不写死）；Esc/点外部/再点 chip 关闭并重置；深/浅色用变量+fallback。设置页保留同一套字段。
 
 ## 适用范围（用户速览）
 
-有 **session id** 的会话都会纳入治理（压缩策略、保护/回注、审计与成本）；**工作区是否有 `.git` 不影响是否受治**（C36 已实现）。每个会话的压缩比独立保存、重启后各自保留；工作区只决定审计/分组与项目默认值，记忆按会话隔离（**`mem_*` 默认读写会话指针库**；`DSH_CG_SESSION_MEMORY=0` 可回退 legacy，供过渡/回滚）。
+有 **session id** 的会话都会纳入治理（压缩策略、保护写入记忆、审计与成本）；**工作区是否有 `.git` 不影响是否受治**（C36 已实现）。每个会话的压缩比独立保存、重启后各自保留；工作区只决定审计/分组与项目默认值，记忆按会话隔离（**`mem_*` 默认读写会话指针库**；`DSH_CG_SESSION_MEMORY=0` 可回退 legacy，供过渡/回滚）。1.1.2 起**取消压缩后的全部自动回注**，只保留记忆写入与 `mem_*` 主动查询。
 
-工作目录不可读/不可写/离线时**仍然受治理**：压缩与审计照常，记忆不落项目并留 `root-unresolved` 审计，压缩比仍保存、重启保留。显式关闭（`policy.early=false`，如 `research` 档）不干预但留审计——落在 `early-skipped` 事件、`reason=out-of-scope`（`out-of-scope` 是 reason 取值，不是独立事件名）；observe-only 只观察不干预、仍记账。
+工作目录不可读/不可写/离线时**仍然受治理**：压缩与审计照常，记忆不落项目并留 `root-unresolved` 审计，压缩比仍保存、重启保留。显式关闭（`policy.early=false`，如 `research` 档）不干预但留审计——落在 `early-skipped` 事件、`reason=out-of-scope`（`out-of-scope` 是 reason 取值，不是独立事件名）；observe-only 只是状态标签，当前 runtime 不按 mode 拦截保护写入或 early，仍记账。
 
-当前已知限制见发布说明（GitHub Releases §4）：`rollback-point` 的 b 类损失与指针回补、显式配置根内多根隔离不完整等；完整清单以当版 Release 说明与 `docs/适用范围与已知限制.md` 为准。
+当前已知限制见发布说明（GitHub Releases §4）：`rollback-point` 的 b 类损失、显式配置根内多根隔离不完整等；完整清单以当版 Release 说明与 `docs/适用范围与已知限制.md` 为准。
 
 ## 新用户先读（5 分钟上手）
 
-> 完整版：[快速上手 →](https://github.com/zz12138111/dsh-context-governance/blob/main/docs/guides/quickstart.md)（含安装步骤）。**1.1.1 起 `package.json` 已去 `private`、可按 npm 分发；是否已上架以 npm registry 为准；本包只含插件运行文件，完整指南在仓库内 `docs/guides/`。**
+> 完整版：[快速上手 →](https://github.com/zz12138111/dsh-context-governance/blob/main/docs/guides/quickstart.md)（含安装步骤）。**1.1.2 起 npm 彻底退出、不发布；唯一分发渠道为 GitHub Releases；本包只含插件运行文件，完整指南在仓库内 `docs/guides/`。**
 
 **一句话**：给长任务加一层「防失忆 + 自动清理」——压缩前替你记笔记，压缩后帮你接上；不用复杂配置，装好默认就工作。
 
 **它会做什么（装完即生效）**
 
-1. **压缩前先写备忘**：动手前把【目标、待办、最近决定、关键约束】存进**会话级记忆**；压缩后只回注核心索引，不生成第二份啰嗦摘要。
+1. **压缩前先写备忘**：动手前把【目标、待办、最近决定、关键约束】存进**会话级记忆**；压缩后不自动回注，需要时用 `mem_*` 主动查询，不生成第二份啰嗦摘要。
 2. **新会话自动带前情提要**：摘要**条目预算 8 行、整段 ≤800 字符**（历史实测约 69 tokens），只带动态状态；与规则文件（AGENTS.md）冲突时**以规则文件为准**。
 3. **提前压但不抢戏**：默认 **60%** 找安全时机清理旧账，清理完收手，不干扰宿主原生压缩。
 4. **一个会话一个档**：长跑 `batch`、写码 `coding`、评审 `review`、研究 `research`（完全不提前压）；会话内可临时微调，重启回默认。
@@ -68,7 +68,7 @@
 
 - 只记任务态（决定/偏好/待办/进度/事实/判据/锚点）；压缩保护条目会保留**最新用户消息首行 ≤200 字**与路径/批次等指针（`captureTitle: false` 可关，改为只存 ID/状态/通用标签），其余正文不入库；命中已知凭据形态直接拒写（fail-closed）。
 - 记忆是**文件**：人可读、可 git、可人工修；无数据库、无向量检索、无第三方依赖。
-- 回注遵守一条硬规则：**详情永不回注**；摘要不可读时只放 ID+状态。
+- 1.1.2 起**取消压缩后的 gov 自动回注**（限压缩完成后；不分 user/非 user、落盘/请求时均无；也不发 MEM 指针通知）；记忆照常写入，默认生产接线带非空 session 时 `mem_*` 按 ID 可查根库受保护条目。既有新会话首步 `memoryHeader`（默认开、role:`user`、仅 active 动态状态）按 G7 保留，不属压缩回注、不得借它推送受保护条/压缩通知（不称插件完全不注入消息）。
 - 压缩沿用宿主或 context-zip，不写第二个压缩引擎，也**不替换** `ctx.compaction`。
 - **1.1 会话级记忆与多根**：root 只作审计/压缩分组；**指针库在用户级** `<home>/context-governance/sessions/<sessionId>/`（`MEMORY.md`/`topics/`/`.id-watermark`），**不进项目根**；共享只经 `shared/<rootId>/` + 显式 `memory promote`；legacy `<root>/memory/governance/` 标 `legacy-shared-v1` **只读**。**已知限制**：显式配置根内多根隔离不完整（v3 冻结口径，不是 bug）。
 > **会话记忆默认口径**：`mem_*` 默认读写会话指针库；`DSH_CG_SESSION_MEMORY=0` 可显式回退 legacy 根级记忆（过渡/回滚用途，审计可见）。
@@ -76,6 +76,8 @@
 ### 隐私边界（准确口径）
 
 - `protection/<cycle>.json`、`topics/*.md`、`MEMORY.md` 里**可能有**：最新用户消息的首行摘要（≤200 字）、规则文件路径、批次路径/数字、回滚点路径、工具 callId。
+- `protection/.entry-kinds` 是 1.1.2 的隐藏正向类别旁路，精确格式 `{version:1,kinds:{MEM-id:kind}}`；`protection/.ordinary-ids` 是隐藏负向普通条台账，精确格式 `{version:1,ids:["MEM-…",…]}`；fail-closed 窗口的待补记 `.ordinary-ids.pending` 同负向格式。它们只存元数据、无标题/正文，不写进 `topics/*.md`；1.1.1 回滚时忽略它们、仍按原格式读写。均为点前缀本地元数据，不是 Windows Hidden 属性或签名防篡改凭据；回滚与迁移应保留记忆根及这些隐藏文件。1.1.2 公开 `create/update/supersede` 的普通条（含同结构 `writer:rule`）由负向/pending 台账排除推断、不获保护类别；旧 1.1.1 已存在的精确同结构普通条有不可区分的低概率遗留风险，**用户已知悉并裁定 A：保留对无标签旧保护条的自动兼容、接受该已披露风险（未消除，不得写彻底解决/普通 rule 绝不获 kind）**。正向存在但负向台账缺失/损坏/含非法项或水位缺失时，本次仅内存 fail-closed（不授 kind、不写/不重写主负向）；窗口内普通 API 若产出/更新后能通过当前旧条推断形态（潜在可误推断的 `writer:rule` 固定结构条）会把 ID 持久化到 pending 并 warning；明显不可推断的其他普通写仅内存记负向，之后经本版 update/supersede 变成可推断形态时补入 pending。恢复旧负向备份/水位后重开先合并 pending 到负向再推断，防止窗口新建/更新/supersede 普通条在水位推进后被误标；pending 不可用则拒绝该潜在可推断普通写。若全部隐藏台账被整体删除且水位推进/状态时间满足，旧根/同结构普通条推断窗口可重现行误标。pending 自身损坏/含非法项会整体停推断（连未标正向真实旧条本次也不授）、不合并/不重写，修复或删除坏 pending 后重开可恢复；仅水位缺失不激活 pending（负向/pending健康时普通写仍直写主负向，推断关闭）。健康主负向写失败先回退 pending，主与 pending 双失败抛 `ORDINARY_PROVENANCE_UNPERSISTED` 拒绝且不改 state；异常窗口勿用普通 API 改无标签真保护条（会被保守排除失 kind）；勿用更旧备份覆盖健康较新主负向。详见记忆契约 §2.1 与 Runbook §8.2。
+- **B1 在途保护 ID 分域**：普通 `create/supersede` 取号避让已物化条目、尚未物化的保护 journal、正向标签和保护水位，不再与在途保护撞 ID；普通 API 不因“正向标签存在”就直接放行，非保护链同 ID 按 `PROTECTION_ID_COLLISION` 拒绝。`materializeProtection` 遇历史冲突显式 `skipped/conflicts`+warning、清理陈旧标签、保留普通条负向身份并归档冲突 journal 留审；正常在途保护条会成功物化，保护同标题 dedupe 优先真实保护条，真实周期由真保护覆盖。`materializeProtection` 为 per-cycle in-flight 单飞，并发第二笔 moved0 无副作用；同一已物化保护记录的残留 journal 重放仅按不可变身份（id/kind/type/writer/risk/confidence/createdAt，owner 当前 evidence 仍为 compaction: 保护链类别；不比较可合法编辑的 source/evidence 具体值）识别 `alreadyMaterialized` 幂等清理，合法 edit evidence/source 后重放旧字节仍保持 kind、不清标签/不写负向/不归档；仅异所有者才真冲突归档整册，归档失败保留源可重试且不报 archived:true/archiveFile:null（只有真实 orphan 文件才报成功）。低残余：首笔 reject 不自动重试（并发 waiter 循环由下一位领跑）；首笔内存已移动但 topic 持久失败后同进程重试可能判 alreadyMaterialized 并删 journal 而磁盘未写（跨文件非原子、保守损失保护不误授）；冲突 owner pending 持久失败不回滚内存且仍尝试归档；归档副本成功但删源失败会失败留双份、重试生成后缀重复 orphan；waiter no-op 不继承首笔 conflicts/archiveFailed 审计。详见契约 §2.1/Runbook §8.3。低残余：ensure 提交前写 provenance 成功后若 entries/topics 后段持久化失败，会留保守 orphan 负向 ID 或仅旧内存状态（偏假阴性不误授）；`protectSync` 对主负向只保留/清理既有记录，主写失败仅 warning、不回退/不抛/不新增 ordinary，保护链继续；主负向与 pending 都是临时+rename、**均无 fsync**；用陈旧备份覆盖健康较新主负向会丢失健康期间直接登记的较新 ID，可能回到旧数据有界误标同类后果。
 - 这些内容**不是**“完整正文”，但也**不是**“只知道 ID”：容易泄露的短句/路径会以标题形式长期留在会话记忆里（`MEMORY.md` 可被人读/提交）。
 - 关闭方式：`captureTitle: false`（只存通用标签 + `source=session:<id>#<seq>` 指针，细节靠 `mem_query` 回原文）。
 - 审计 `audit.jsonl` 永不写标题/正文，只写元数据；凭据形态（**8 条正则 / 6 个厂商族**，见 `src/memory/contract.js:61-70`）在写入记忆前会被拒。
@@ -95,7 +97,7 @@ packages/dsh-context-governance/
 │  │  ├─ protection.js         压缩前后保护校验（6 项）
 │  │  ├─ protection-memory.js  5 类保护项 → 标题+指针
 │  │  ├─ selection.js          冲突检测 + 模式/降级
-│  │  └─ runtime.js            CompressionGuard（start 固化 / end 回注 / 写盘耗时）
+│  │  └─ runtime.js            CompressionGuard（start 固化记忆 / end 校验与报告 / 写盘耗时；1.1.2 零自动回注）
 │  ├─ policy.js                M2 策略层：四层合成/校验/native/压力四段（纯函数）
 │  ├─ commands/cg-status.js    `/cg status`、`/cg policy show`、`/cg set`
 │  └─ tools/mem-tools.js       mem_write / mem_query
@@ -110,22 +112,22 @@ packages/dsh-context-governance/
 ## 工具面（T2）
 
 - `mem_write`：`create` / `update` / `confirm` / `supersede` / `expire`；模型写入与高风险项默认 `proposed`。
-- `mem_query`：不带 `ids` 只回索引行；带 `ids` 才回详情（≤20 条）。
+- `mem_query`：不带 `ids` 只回索引行；带 `ids` 才回详情（≤20 条）。1.1.2 起压缩后不再自动推送，需主动查询。
 
 ## 压缩面（T3 + T4）
 
 - 订阅 `session/event`：`compaction/start` 快照 → `summary` 校准 → checkpoint → `end` 核对；**只读**，不改宿主。
-- 识别宿主默认 / context-zip（运行时标记），自检失败或 provider 未知 → `observe-only`；摘要不可读 → `degraded-summary-unreadable`。
+- 识别宿主默认 / context-zip（运行时标记），自检失败或 provider 未知 → 状态标签 `observe-only`（不拦保护写入/early）；摘要不可读 → `degraded-summary-unreadable`。
 - 保护检查：最新用户消息、规则注入（**仅审计：当前版本由宿主下个 pre-step 自愈，历史修订版不重放；插件不重建 rules**）、工具配对切口、批次清单、回滚点、产物/摘要。
 - **压缩前固化（S4=B）**：`compaction/start` 内同步写 5 类**记忆指针**（最新用户首行、规则在场、批次 STATE、回滚点、未闭合 callId）到 `protection/` journal 与记忆；随后异步物化。
-- **压缩后 surface 重建**：**只重建 `latestUser`**（`source.form='surface-rebuild'`）；rules 不重建，指令/目录由宿主下个 pre-step 自愈。
-- **回注**：`compaction/end` 后首个 microtask 注入一次 `ID+状态+（未覆盖时）标题`；详情永不回注；同 cycle 去重。
-- 失败：写失败 → audit + `degraded-protection`；注失败 → audit + `observe-only`；均不抛宿主。
-- 发现（**真实 16 次压缩**；原始数据 `analysis/e1e2/data/compaction-inventory.json`，47 个会话逐会话 `compactions` 求和 = 16）：宿主**手动压缩不保护**最新用户消息/批次/回滚点；T4 采用"记忆指针 + 显式告警 + 回注标题"补偿（S4=B 已拍板）。
+- **压缩后不重建、不自动回注（1.1.2）**：`latestUser` 的 `surface-rebuild` 原话副本与旧 user-role notice 均已砍；rules 只做委托分类，由宿主下个 pre-step 自愈（本插件不重建）。
+- **压缩回注 = 零**：`compaction/end` 后不再向 session/surface/请求注入任何 gov 回注内容（任何角色、落盘或请求时均无；无 MEM 指针通知）；旧 `reinjection.maxFailures` 仅作已废弃无效果键被配置接受。`memoryHeader` 新会话首步既有能力保留，不属压缩回注。
+- 失败：保护写失败 → audit + `degraded-protection`；不抛宿主；旧回注失败降级/暂停机制已随自动回注一起移除。
+- 发现（**真实 16 次压缩**；原始数据 `analysis/e1e2/data/compaction-inventory.json`，47 个会话逐会话 `compactions` 求和 = 16）：宿主**手动压缩不保护**最新用户消息/批次/回滚点；1.1.2 取消自动回注后仅保留记忆写入/记录与 `mem_*` 主动查询，不再以回注标题补偿。
 
 ## 状态与审计（T5）
 
-- `/cg status`：后端/能力、mode/degraded/conflicts、记忆计数、上次压缩/回注、写盘 `p50/p95`、审计文件与最近失败；P1 起另有 `roots:` 根清单、`root-audit:` 与 `diagnostics: file=…`。
+- `/cg status`：后端/能力、mode/degraded/conflicts、记忆计数、上次压缩/成本、写盘 `p50/p95`、审计文件与最近失败（1.1.2 不再展示回注能力/计数）；P1 起另有 `roots:` 根清单、`root-audit:` 与 `diagnostics: file=…`。
 - 审计 `audit.jsonl`：显式字段白名单（`src/audit.js` 的 `AUDIT_FIELD_WHITELIST`）；只写元数据，不写正文/标题；敏感字符串替换为 `[redacted:kind]`。
 - 写盘耗时：每次 `protectSync` 的 `durationMs` 进 audit 与 guard 样本；`/cg status` 显示 p50/p95；判据 p95>50ms 才考虑减 fsync，**不改异步**。
 - M1.2：`capability@apply`/`capability@ready` 两行能力探测（诊断 + audit，只记类型）；`tokenMeter` 延迟获取 + `assistant/message.usage` 兜底；`compaction-cost` 增加 `tokensBefore/AfterSource`（`tokenMeter`/`usage`/`none`）与可选 parts，`auditVersion` 自 0.1.11 起为 `cost-v1.1`；`/cg status` 增加 `last-cost:` 行。
@@ -171,11 +173,11 @@ config:
     backendVersion: ""                # 空 = 运行时识别，版本标 unknown
   diagnostics:
     logFile: ""                       # 空=默认用户级 <home>/context-governance/logs/governance.log；显式必须是绝对路径且只允许用户级或该根 memory/governance（v3 containment）
-    # 0.2.2 起：除启动/能力行外，保护失败也写一行（只记检查名，不记 detail/正文）
+    # 0.2.2 起：除启动/能力行外，保护失败也写一行（1.1.2 起记固定子原因 detail 定位分支，不写正文）
   audit:
     maxBytes: 8388608                 # 8 MiB 后轮转 audit-YYYYMMDD.jsonl
-  reinjection:
-    maxFailures: 3                    # 连续回注失败阈值（1–20）
+  reinjection:                        # 已废弃（1.1.2 起无效果，仅为旧 profile 兼容接受）
+    maxFailures: 3                    # 已废弃、无效果：旧回注失败阈值；不恢复任何回注
   memoryHeader:
     enabled: true                     # M3 T2（0.3.1）：新会话 header 默认开；/cg header off 或此键可关
     maxLines: 8                       # ≤8 行；配额 todo2/progress2/decision2/anchor1/preference1
@@ -230,7 +232,7 @@ cd packages/dsh-context-governance
 node --test "test/*.test.mjs"
 ```
 
-运行 `node --test "test/*.test.mjs"`。**测试数以现跑输出为准**：当前全量 **705/705、fail 0**。历史快照「1.0 全量 486/486 ×3、P3 fix 后 488/488」**无归档日志可复核**（`test-run-*.log` / `p3-fix-full-final.log` 均不在库内、磁盘亦无），只作版本沿革记录、已过时。覆盖字段/状态/并发/外部修改/锁/损坏/敏感信息/工具/宿主 schema 子集/适配器/保护/运行时/项目归属/隐私开关/固化/回注/审计/轮转/只读/能力探测/S1–S6/真实自动+手动序列回放/版本单一来源，以及多根 registry/store pool/RootGuardPool、v1→v2 迁移、configRoot 合并、只读披露。
+运行 `node --test "test/*.test.mjs"`。**测试数以现跑输出为准**：1.1.2 修复轮现跑 **736 tests / 735 pass / 1 fail**（唯一 fail 是仓库 tracked 文件 `no-control-chars` 测试读取主工作树已删除的 13 个旧 `TASKS\REQ-20261025-*` 的既存环境问题，非本包改动；排除该文件 735/735，clean HEAD 基线 706/706 全绿）。历史快照「1.0 全量 486/486 ×3、P3 fix 后 488/488」**无归档日志可复核**（`test-run-*.log` / `p3-fix-full-final.log` 均不在库内、磁盘亦无），只作版本沿革记录、已过时。覆盖字段/状态/并发/外部修改/锁/损坏/敏感信息/工具/宿主 schema 子集/适配器/保护/运行时/项目归属/隐私开关/固化/零自动回注/审计/轮转/只读/能力探测/S1–S6/真实自动+手动序列回放/版本单一来源，以及多根 registry/store pool/RootGuardPool、v1→v2 迁移、configRoot 合并、只读披露。
 
 ## 1.0 P4 观察项（发布口径）
 
@@ -242,7 +244,7 @@ node --test "test/*.test.mjs"
 
 ## 设计约束（与架构一致）
 
-- 回注只放 `ID + 状态 + 指针`；未覆盖时最多补一行标题；详情永不回注（E2）。
+- 1.1.2 起只取消压缩后的 gov 自动回注（含 MEM 指针通知）；记忆只写入/记录，由 `mem_*` 主动查询；既有 `memoryHeader` 新会话首步保留（G7）。`latest-user-message: pass`/`report.ok=true` 经 materialized 覆盖得到时仅表保护记录已物化，不表上下文无损/原话仍在；`compaction-loss=0` 不等于无上下文丢失（G3）。
 - 进程内单写者队列；跨进程只做检测与只读，不承诺合并。
 - 原子写（临时文件 + rename），覆盖前留一代 `.bak`。
 - 不写凭据；命中常见凭据形态直接拒绝。
@@ -258,8 +260,8 @@ node --test "test/*.test.mjs"
 | 版本以 `package.json` 为唯一来源 | `packages/dsh-context-governance/package.json:3`（`"version"`） | A |
 | 已发布 `v1.1.0` / 包面锚 `52e5fe8` / 49 文件 / 282,986 B / SHA256 | `git cat-file -p v1.1.0` → 对象 `341f0f7` → commit `624db37`；`(tar -tf dist\dsh-context-governance-1.1.0-rc.19.zip \| Measure-Object).Count` → `49`；`(Get-Item …).Length` → `282986`；`(Get-FileHash … -Algorithm SHA256).Hash` → `A3AAD8CD…C02F9846` | A |
 | `install.ps1` 三步（备份 / `file:` 依赖 + bundles / junction） | `install.ps1:585`、`:459`+`:596`、`:601-618`、`:578` | A |
-| 1.1.0 及更早的 Release zip **不含** `install.ps1`（49 项）；1.1.1 起 `files` 白名单纳入该脚本，**两产物 50 条目待出包后实测** | `package.json` 的 `files` 段（当前 HEAD `:32-38`，含 `install.ps1`）；1.1.0 rc.19 zip 49 条目无该脚本（`tar -tf` 可数）；1.1.1 实测 50/含脚本后再升 A | B |
-| `engines.dsh` 三段区间（第三段 0.3.x 已声明、未在本机验证） | `package.json` 的 `engines` 段（当前 HEAD `:50-53`，第三段 `>=0.3.0-0 <0.4.0-0`）；`0.3.x 未在本机验证` | A |
+| 1.1.0 及更早的 Release zip **不含** `install.ps1`（49 项）；1.1.1 起 `files` 白名单纳入该脚本，已发布 `dsh-context-governance-1.1.1.zip` 实测 50 条目且含 `install.ps1` | `package.json` 的 `files` 段；1.1.0 rc.19 zip 49 条目无该脚本；1.1.1 zip 295,595 B / SHA256 `EB11FC51…BB9F`，`tar -tf` 50 文件含 `install.ps1` | A |
+| `engines.dsh` 三段区间（第三段 0.3.x 已转正：event-level 已实跑，full 未在 0.3.x 实测不宣称） | `package.json` 的 `engines` 段（当前 HEAD `:50-53`，第三段 `>=0.3.0-0 <0.4.0-0`）；`src/compress/adapters.js:36-39` | A |
 | 摘要条目 8 行 / 整段 800 字符 | `src/memory/header.js:22-23`；整段硬截断 `:128` | A |
 | 历史实测约 69 tokens | `analysis/req-20261025-11/T3-评测记录.md:29`（3 条 / 276 字符）；算式 `src/memory/header.js:156` | B |
 | 默认 60% 提前压 | `src/policy.js:14` = `'compact.at': 0.60,` | A |
@@ -284,16 +286,9 @@ node --test "test/*.test.mjs"
 | 配置默认值（`windowTokens` 1,000,000 / `reservedTokens` 256,000 / `oldAgeDays` 14 / `oldLimit` 30 / 读盘上限 64,000 字符 / `proposedTtlDays` 7 / `dedupWindowDays` 7 等） | `src/index.js:86-139`（`DEFAULT_CONFIG`）；审计上限 `src/audit.js:21` | A |
 | 样例输出为「示意/裁剪，非实跑」 | 文件在库内、非包内：`analysis/req-20261025-09/samples-0.2.1.txt`（`git ls-files` 命中；包内 `git ls-tree \| grep sample` 为空） | A |
 | 命令面 8 条；`/cg compact now`、`/cg cost` 未实现 | `src/commands/cg-status.js:875/942/980/993/1029/1035`；`now`/`cost` 走 usage 分支 `:1047` | A |
-| 测试 705/705 | `node --test "test/*.test.mjs"` → `pass 705 / fail 0` | A |
+| 测试现状（1.1.2 修复轮） | `node --test "test/*.test.mjs"` → `tests 736 / pass 735 / fail 1`（唯一 fail 为既存 no-control-chars 缺失旧 tracked TASKS 的环境问题；排除该文件 735/735，clean HEAD 706/706 全绿） | A |
 | 历史「486/486 ×3」「488/488」 | **无归档日志**（`test-run-*.log`、`p3-fix-full-final.log` 在 `git ls-files` 与磁盘均不存在），不可复核，仅作沿革 | B |
 | orphaned journal 只归档、无 TTL/GC | `git grep -n -i -E "orphan[^\n]{0,80}(delete\|remove\|unlink\|purge\|gc\b)" b9dad13 -- packages/dsh-context-governance/src` → **0 命中（exit=1）**；正证「不删除」：`src/memory/store.js:700-701`（注释「归档到 `protection/orphaned/`，**不删除**；P3 不做 TTL/GC」）。注：`store.js:738` 的 `fs.rm` 删的是**源 journal**（归档副本写完之后），不是 orphaned 归档件 | A |
 | EBUSY 不宣称零抖动 | 机制：`src/compress/runtime.js:580`（`EACCES/EPERM/EROFS/ENOSPC/EBUSY` → `#setReadOnly`）、`:2082`（同款第二处）。读数**需真机**：Windows 本机 / 桌面 `desktop` profile / **需重启**（先停 DSH 实例再跑，避免残留句柄）/ 当刻状态（当刻运行实例数与残留句柄；历史 486-488 原始日志未归档、不可复核） | C |
 | 只读根 `protection=unavailable` + `b1-host-native-unprotected` | **机制可 A 档**：`src/compress/runtime.js:1976-1988`（`#markHostNativeUnprotected` → `protection:'unavailable'` + `b1-host-native-unprotected` 审计 `:1987`、`protection-skip` `:1988`）。**读数需真机**：Windows 本机 / 桌面 `desktop` profile / **无需重启**（每个 compaction start 调 `#refreshReadOnly()` 重试恢复，`:421`、`:2472`）/ 当刻状态（当刻根可写性；P4 演练报告在库，数字无逐条归档） | C |
 | 多根 registry/store pool、v1→v2 迁移 | registry：`src/roots/registry.js:102`（`class RootRegistry`）、`:448`（`resolveSessionRoot`）、`:452`（`#resolveSessionRootInner`）；store pool：`src/roots/store-pool.js:25`（`class RootStorePool`）、`:189`（`get`）、`:283`（`closeIdle`）；v1→v2：`src/root-state.js:443`（`loadStateV2`）、`:468`（判 `version`）、`:474`（`buildV2FromV1`）、`:479`（写 `.v1.bak`）、`:369`/`:373`（`copyFileSync` 落备份） | A |
-
-
-
-
-
-
-

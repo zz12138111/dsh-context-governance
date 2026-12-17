@@ -1,7 +1,7 @@
 /**
  * `/cg status`（T5）。
  *
- * 只读展示：后端/能力、治理模式与降级项、记忆计数、上次压缩/回注、写盘 p50/p95、审计文件。
+ * 只读展示：后端/能力、治理模式与降级项、记忆计数、上次压缩/成本、写盘 p50/p95、审计文件。
  * 命令注册与输出都走宿主公开接口；本文件不 import 任何 `@deepseek-ai/*` 包，便于单测。
  */
 
@@ -236,30 +236,18 @@ function statusText({ store, guard, audit, rootAudit = null, rootsView = null, r
         `shadowed=${last.shadowedSeqs?.length ?? 0} ` +
         `checkpoint=${last.checkpointSeq ?? '-'} failures=${last.failures?.map((failure) => failure.name).join(',') || 'none'}`,
       );
-      const reinjection = last.reinjection;
       if (last.protection === 'unavailable') {
         lines.push(
           `b1-host-native-unprotected: true compaction=${last.compaction ?? 'unknown'} ` +
           `reason=${last.protectionReason ?? 'read-only-root'}`,
         );
       }
-      if (reinjection === undefined) lines.push('last-reinjection: not-recorded');
-      else {
-        lines.push(
-          `last-reinjection: status=${reinjection.status} seq=${reinjection.seq ?? '-'} ` +
-          `lines=${reinjection.lines ?? '-'}`,
-        );
-      }
     }
-    const reinjectionState = status.protection.reinjectionSuspended
-      ? `suspended(${status.protection.reinjectionFailureStreak ?? 0}/${status.protection.maxReinjectionFailures ?? '-'})`
-      : `enabled(streak=${status.protection.reinjectionFailureStreak ?? 0},maxFailures=${status.protection.maxReinjectionFailures ?? '-'})`;
     const cost = status.lastCost ?? null;
     lines.push(cost === null ? 'last-cost: none' : costLine(status));
     lines.push(
       `protection: writes=${status.stats.protectionWrites} writeFailures=${status.stats.protectionWriteFailures} ` +
-      `reinjections=${status.stats.reinjections} injectionFailures=${status.stats.reinjectionFailures} ` +
-      `pendingJournals=${status.protection.pendingJournals} reinjection=${reinjectionState}` +
+      `pendingJournals=${status.protection.pendingJournals}` +
       `${status.protection.readOnly ? ` read-only=${status.protection.readOnlyReason ?? 'unknown'}` : ''}`,
     );
     if (status.stats.auditWriteFailures > 0 || status.stats.auditSkippedReadOnly > 0) {
@@ -857,7 +845,7 @@ export function createStatusCommand({ store = null, guard = null, getGuard = nul
   return {
     definitionId: CG_COMMAND_DEFINITION_ID,
     name: CG_COMMAND_NAME,
-    description: '上下文治理状态：后端/能力、策略链、记忆、上次压缩与回注、prune 成本、写盘 p50/p95、审计、纳管根清单',
+        description: '上下文治理状态：后端/能力、策略链、记忆、上次压缩与成本、prune 成本、写盘 p50/p95、审计、纳管根清单',
     // C37⑥：`project-template` 必须在本命令的可见帮助里出现（不强制 client UI）；与 :945 的 fallback usage 同字面。
     input: { hint: 'status | status last-cost | policy show | set <key>=<value> | set reset | header on|off | profile <batch|coding|review|research>|reset | project-template [show|create compact.at=0.5|clear]（项目模板：显式创建/清除）' },
     handler: async (invocation = {}) => {

@@ -1,18 +1,14 @@
 /**
- * 压缩观测 + 保护固化/回注循环（T3 → T4）。
+ * 压缩观测 + 保护固化循环（1.1.2 起压缩路径零自动回注：只写记忆，不向会话补任何消息；既有新会话首步 memoryHeader 不在本循环内）。
  *
  * 时序（宿主真实约束）：
  *   compaction/start  → 只读快照 → **同步**写保护 journal（唯一摘要生成前窗口）
  *   compaction/summary→ 校准摘要可读性/覆盖判断素材
  *   user/message      → 记录 checkpoint seq
- *   compaction/end    → 保护核对 + audit；随后 microtask 回注一次
+ *   compaction/end    → 收尾 microtask：保护核对 + audit + 发布本周期报告就绪
  *
- * 为什么回注在 end 之后而不是 checkpoint 与 end 之间：
- *   checkpoint 的 append 仍处于发布期，`session.append()` 重入会被宿主拒绝
- *   （"session append cannot reenter while another append is being published"）；
- *   宿主在 commit 返回后立刻 append end，两者之间没有可插入的同步窗口。
- *   因此选择 end 发布后的首个 microtask：仍在同一 tick、下一轮模型调用之前，
- *   E2 已证实这种注入会在下一次压缩被吞，符合“每周期一次”。
+ * 1.1.2 取消压缩后的 gov 自动回注（既有新会话首步 memoryHeader 保留，不属压缩回注）：不再构造任何 gov 消息、不调用 session.append，
+ * 不保留替代注入通道；受保护条目照常写进记忆，模型可按需用 mem_* 主动查询（G3：materialized pass 不表上下文无损）。
  *
  * 永不：替换 provider、抛错给宿主、写消息正文到记忆/审计。
  */
@@ -34,12 +30,10 @@ import {
   withInference,
 } from './adapters.js';
 import { buildProtectionItems } from './protection-memory.js';
-import { formatPointer } from '../memory/contract.js';
-import { snapshotProtection, sourceKindOf, summaryTextOf, verifyProtection, shadowedSeqsOf, rebuildProtectionSurface } from './protection.js';
+import { snapshotProtection, sourceKindOf, summaryTextOf, verifyProtection, shadowedSeqsOf, collectDelegatedSelfHealRules } from './protection.js';
 import { selectMode } from './selection.js';
 
 const MAX_REPORTS = 20;
-const REINJECTION_SOURCE_KIND = 'plugin:context-governance';
 /**
  * S1.2：`waitForReport` / `early-forced` 等本 cycle 报告的上限（唯一数字定义点，
  * `early-wiring.js` 从这里引用，两处不得再各自写字面量）。
@@ -60,6 +54,21 @@ function cloneJson(value) {
   } catch {
     return null;
   }
+}
+
+const SELF_HEAL_KINDS = Object.freeze(['agent-instructions', 'skill-catalog']);
+
+/** 宿主自愈候选事件（仅内存判据；不保存正文，不是回注）。 */
+function selfHealEventOf(event) {
+  if (event?.type !== 'user/message' && event?.type !== 'system/message') return null;
+  const data = event?.data ?? {};
+  const message = event?.type === 'system/message' ? (data?.message ?? null) : data;
+  const source = message?.source ?? data?.source ?? null;
+  if (source === null || typeof source !== 'object') return null;
+  if (source.plugin === 'context-governance' || source.form === 'surface-rebuild') return null;
+  const kind = source.kind ?? null;
+  if (kind === null || !SELF_HEAL_KINDS.includes(kind)) return null;
+  return { message, source, kind };
 }
 
 function normalized(value) {
@@ -132,11 +141,10 @@ function coveredBySummary(meta, summaryText) {
  * @property {object} [logger]
  * @property {() => Date} [now]
  * @property {boolean} [enabled]
- * @property {object} [store] MemoryStore；缺省时只做 T3 观测，不做固化/回注。
+ * @property {object} [store] MemoryStore；缺省时只做 T3 观测，不做固化。
  * @property {object} [audit] AuditLog；缺省时按 store.rootDir 创建。
  * @property {object} [rootAudit] 用户级 root audit；只读根不可写 per-root audit 时的披露落点。
  * @property {string} [rootId] 根标识（root audit 归因）。
- * @property {{enabled?:boolean,maxLines?:number,maxChars?:number}} [reinjection]
  */
 export class CompressionGuard {
   #ctx;
@@ -155,7 +163,6 @@ export class CompressionGuard {
   #store;
   #audit;
   #rootAudit;
-  #reinjection;
   #pending = new Map();
   /** P3：early 预写 journal（按 session），start 到达前不删；超时只标 unknown。 */
   #earlyPending = new Map();
@@ -169,10 +176,12 @@ export class CompressionGuard {
   #auditFile = '';
   /** C35③：压缩后待宿主下个 pre-step 自愈的类别（agent-instructions / skill-catalog）登记。 */
   #pendingHeals = new Map();
+  /** FR-010：按原始 seq 记录的宿主自愈/回合边界台账（仅内存判据，不存正文、不落盘）。 */
+  #healLedger = new Map();
   /** C36 裁定 3：policy-resolved 按 compactionId 去重（每 cycle 1 条）。 */
   #policyResolvedSeen = new Set();
   #resolvePolicy = null;
-  /** S1：已写完保护/回注、可供 early 审计读取的本 cycle 报告 id。 */
+  /** S1：保护/成本/记录已收尾、可供 early 审计读取的本 cycle 报告 id。 */
   #readyReports = new Set();
   /** S1.2：等待本 cycle 报告的 early 接线（最多 `EARLY_REPORT_WAIT_MS`，当前 60000ms）。 */
   #reportWaiters = new Set();
@@ -181,10 +190,6 @@ export class CompressionGuard {
   #unsubscribe = null;
   #started = false;
   #eventApi = false;
-  #reinjectionFailureStreak = 0;
-  #maxReinjectionFailures = 3;
-  #protectionSuspended = false;
-  #skipProtectionThisCycle = false;
   #tokenMeter = null;
   #meterFiber = null;
   #lastUsage = new Map();
@@ -221,10 +226,7 @@ export class CompressionGuard {
   /** 1.0 #1：会话归域判定（由 index 注入 resolveScope；缺省用根边界兜底）。 */
   #scopeResolver = null;
   #captureTitle = true;
-  /** 用户 A 回滚开关：false 时整段 surface 重建（现只含 latestUser）跳过（默认 true）。 */
-  #rebuildEnabled = true;
   #scopeWarned = new Set();
-  #lastInjection = new Map();
   #stats = {
     events: 0,
     starts: 0,
@@ -242,9 +244,6 @@ export class CompressionGuard {
     protectionWriteFailures: 0,
     lastProtectionWriteMs: 0,
     materializeFailures: 0,
-    reinjections: 0,
-    reinjectionFailures: 0,
-    reinjectionSkips: 0,
     auditWriteFailures: 0,
     auditSkippedReadOnly: 0,
     interruptedCycles: 0,
@@ -253,7 +252,6 @@ export class CompressionGuard {
     /** P1：未纳管根（unmanaged-root）与无根（no-root）事件只计数，不写审计。 */
     unmanagedEvents: 0,
     noRootEvents: 0,
-    reinjectionShadowed: 0,
     /** P3：early 预写 start 超时/终态归档计数（不冒充 protected）。 */
     earlyTimeouts: 0,
     earlyArchived: 0,
@@ -278,19 +276,11 @@ export class CompressionGuard {
     this.#onlyProject = options.onlyProject !== false && this.#projectRoot !== '';
     this.#scopeResolver = typeof options.resolveScope === 'function' ? options.resolveScope : null;
     this.#captureTitle = options.captureTitle !== false;
-    this.#rebuildEnabled = options.rebuildEnabled !== false;
     // C36 裁定 3：每压缩 cycle 首事件解析策略并写 policy-resolved。
     this.#resolvePolicy = typeof options.resolvePolicy === 'function' ? options.resolvePolicy : null;
     this.#readOnly = this.#store?.status?.readOnlyReason !== null && this.#store?.status?.readOnlyReason !== undefined;
     this.#auditFile = typeof options.auditFile === 'string' ? options.auditFile : '';
     this.#readOnlyReason = this.#readOnly ? this.#store.status.readOnlyReason : null;
-    this.#reinjection = {
-      enabled: options.reinjection?.enabled !== false,
-      maxLines: Math.min(Math.max(options.reinjection?.maxLines ?? 8, 1), 20),
-      maxChars: Math.min(Math.max(options.reinjection?.maxChars ?? 800, 120), 4000),
-      maxFailures: Math.min(Math.max(options.reinjection?.maxFailures ?? 3, 1), 20),
-    };
-    this.#maxReinjectionFailures = this.#reinjection.maxFailures;
     this.#onFirstEvent = typeof options.onFirstEvent === 'function' ? options.onFirstEvent : null;
     this.#startWaitMs = Math.max(Number(options.startWaitMs) || 120_000, 10);
     this.#schedule = typeof options.schedule === 'function'
@@ -518,6 +508,8 @@ export class CompressionGuard {
     this.#pending.clear();
     // C35③：无下一轮时到 stop 仍未自愈 → session-ended fail+loss，不静默。
     this.#settleAllPendingHeals('session-ended');
+    // FR-010：台账只服务运行期观测；卸载时清掉，避免 session key/元数据长期滞留进程内存。
+    this.#healLedger.clear();
     // P3：early 预写未关联 start 的 journal 只归档，不 discard；异步清理，dispose() 可 await。
     if (this.#earlyStopArchive === null) {
       this.#earlyStopArchive = this.#archiveAllEarly('observer-disposed');
@@ -540,11 +532,8 @@ export class CompressionGuard {
   async preProtect(session) {
     const sessionId = this.#sessionKey(session);
     if (sessionId === null) return { ok: false, reason: 'no-session' };
-    if (this.#store === null || !this.#reinjection.enabled) return { ok: false, reason: 'no-store' };
+    if (this.#store === null) return { ok: false, reason: 'no-store' };
     if (this.#earlyPending.has(sessionId)) return { ok: false, reason: 'pending-cycle' };
-    if (this.#skipProtectionThisCycle || this.#protectionSuspended) {
-      return { ok: false, reason: 'protection-suspended' };
-    }
     if (this.#readOnly) await this.#refreshReadOnly();
     if (this.#readOnly) return { ok: false, reason: 'read-only' };
     if (this.#store.status?.writable !== true) return { ok: false, reason: 'read-only' };
@@ -573,7 +562,10 @@ export class CompressionGuard {
         cycleKey,
         compactionId: null,
         sessionId,
-        items: built.items,
+        items: built.items.map((item, index) => ({
+          ...item,
+          ...(typeof built.meta[index]?.kind === 'string' ? { protectionKind: built.meta[index].kind } : {}),
+        })),
       });
     } catch (error) {
       const code = error?.code ?? 'PROTECTION_WRITE';
@@ -584,7 +576,7 @@ export class CompressionGuard {
     }
     if (entries.length === 0) return { ok: false, reason: 'empty-snapshot' };
     const durationMs = Date.now() - writeStartedAt;
-    // D-MGMT-023：ids 只记“会落盘”的条；同标题重复条单独记 dedupedIds（回注仍用它们）。
+    // D-MGMT-023：ids 只记“会落盘”的条；同标题重复条单独记 dedupedIds（不落盘，仅留 journal/覆盖映射）。
     const admittedEntries = entries.filter((entry) => entry.deduped !== true);
     const dedupedEntries = entries.filter((entry) => entry.deduped === true);
     const auditOk = this.#auditEvent('protection-write', {
@@ -763,16 +755,13 @@ export class CompressionGuard {
         notes: [...(this.#adapter.notes ?? [])],
       },
       protection: {
-        enabled: this.#store !== null && this.#reinjection.enabled,
+        enabled: this.#store !== null,
         storeRoot: this.#store?.rootDir ?? null,
         auditFile: this.#audit?.file ?? null,
         auditMaxBytes: this.#audit?.maxBytes ?? null,
         auditSizeBytes: this.#audit?.sizeBytes ?? 0,
         auditRotations: this.#audit?.rotations ?? 0,
         pendingJournals: this.#store?.protectionPending ?? 0,
-        reinjectionFailureStreak: this.#reinjectionFailureStreak,
-        reinjectionSuspended: this.#protectionSuspended || this.#skipProtectionThisCycle,
-        maxReinjectionFailures: this.#maxReinjectionFailures,
         readOnly: this.#readOnly,
         readOnlyReason: this.#readOnlyReason,
       },
@@ -800,7 +789,7 @@ export class CompressionGuard {
   }
 
   /**
-   * S1/S1.1：等待本 cycle 的完整报告（保护校验 + 回注结果已写回），供 early 审计使用。
+ * S1/S1.1：等待本 cycle 的完整报告（保护校验/成本结果已写回；1.1.2 起无回注结果），供 early 审计使用。
    *
    * 只在 `compaction/end` 的收尾 microtask 完成后才 resolve；最多等 `EARLY_REPORT_WAIT_MS`。
    * 返回 `{ ok, reason, report, waitedMs }`，`reason ∈ 'timeout' | 'mismatch' | 'none'`：
@@ -872,7 +861,7 @@ export class CompressionGuard {
     });
   }
 
-  /** S1：通知等待者；报告在回注收尾后才进入 readyReports，避免 early 读到 reinjection=null 的半成品。 */
+  /** S1：报告收尾完成后通知等待者（1.1.2 起不再依赖任何回注 microtask）。 */
   #notifyReportWaiters(report) {
     for (const waiter of [...this.#reportWaiters]) {
       try {
@@ -884,7 +873,7 @@ export class CompressionGuard {
   }
 
   /**
-   * S1.3：订阅"报告已就绪"（回注结果已写回）。只读、不排队、不阻塞；
+ * S1.3：订阅"报告已就绪"（保护校验/成本结果已写回；1.1.2 起无回注结果）。只读、不排队、不阻塞；
    * 返回退订函数。用于 `early-forced` 超窗后由 early 接线做迟到回填。
    */
   onReportReady(listener) {
@@ -905,10 +894,99 @@ export class CompressionGuard {
     }
   }
 
+  /** FR-010：只内存、只判据元数据的原始事件台账；对每个受管会话事件先记，不依赖当前有无 pending。 */
+  #observeHealLedger(session, event) {
+    const sessionId = this.#sessionKey(session);
+    if (sessionId === null) return;
+    const seq = event?.seq;
+    if (typeof seq !== 'number' || !Number.isFinite(seq)) return;
+    let ledger = this.#healLedger.get(sessionId);
+    if (ledger === undefined) {
+      ledger = { heals: [], turns: [] };
+      this.#healLedger.set(sessionId, ledger);
+    }
+    if (event?.type === 'turn/start') {
+      ledger.turns.push({ turn: event?.data?.turn ?? null, startSeq: seq, endSeq: null, ended: false });
+      if (ledger.turns.length > 64) ledger.turns.splice(0, ledger.turns.length - 64);
+      return;
+    }
+    if (event?.type === 'turn/end') {
+      for (let index = ledger.turns.length - 1; index >= 0; index -= 1) {
+        const turn = ledger.turns[index];
+        if (!turn.ended && turn.turn === (event?.data?.turn ?? null)) {
+          turn.endSeq = seq;
+          turn.ended = true;
+          break;
+        }
+      }
+      return;
+    }
+    const heal = selfHealEventOf(event);
+    if (heal === null) return;
+    // selfHealEventOf 返回的是 {message, source, kind} 包装；真实来源字段在 heal.source。
+    // 只白名单保存最小判据元数据（kind/form/plugin/changes[].path/digest），不保存事件、消息 content 或原 source 引用。
+    const rawSource = heal.source;
+    const rawChanges = Array.isArray(rawSource.changes) ? rawSource.changes : null;
+    const shortText = (value, max) => (typeof value === 'string' && value.length <= max ? value : null);
+    const changes = rawChanges === null || rawChanges.length > 64
+      ? null
+      : rawChanges.map((change) => ({
+        path: shortText(change?.path, 1024),
+        digest: shortText(change?.digest, 128),
+      }));
+    const form = shortText(rawSource.form, 64);
+    const plugin = shortText(rawSource.plugin, 128);
+    const safeSource = {
+      kind: heal.kind,
+      ...(form === null ? {} : { form }),
+      ...(plugin === null ? {} : { plugin }),
+      ...(changes === null ? {} : { changes }),
+    };
+    ledger.heals.push({ seq, kind: heal.kind, source: safeSource });
+    if (ledger.heals.length > 256) ledger.heals.splice(0, ledger.heals.length - 256);
+  }
+
+  #firstTurnAfter(sessionId, endSeq) {
+    if (typeof endSeq !== 'number' || !Number.isFinite(endSeq)) return undefined;
+    const turns = this.#healLedger.get(sessionId)?.turns ?? [];
+    return turns
+      .filter((turn) => Number.isFinite(turn.startSeq) && turn.startSeq > endSeq)
+      .sort((left, right) => left.startSeq - right.startSeq)[0];
+  }
+
+  /** 迟到登记时回查：首个后续完整 turn 已发生自愈则 verified；已结束仍无则 missing；未结束则等。 */
+  #reconcilePendingHeal(session, item) {
+    const sessionId = this.#sessionKey(session);
+    if (sessionId === null) return;
+    const ledger = this.#healLedger.get(sessionId);
+    if (ledger === undefined) return;
+    // G5：边界未知（compaction/end 缺 seq）存 null——绝不当成 -1/最早历史 turn 立即结算；
+    // 保守等后续 turn/start 绑定窗口（无后续则到 stop/abort 显式结算）。
+    if (typeof item?.endSeq !== 'number' || !Number.isFinite(item.endSeq)) return;
+    const turn = this.#firstTurnAfter(sessionId, item.endSeq);
+    if (turn === undefined) return;
+    if (item.windowTurnId === null) {
+      item.windowTurnId = turn.turn;
+      item.windowStartSeq = turn.startSeq;
+      item.windowEndSeq = turn.endSeq;
+    }
+    const candidate = ledger.heals
+      .filter((heal) => heal.kind === item.kind
+        && heal.seq > item.endSeq
+        && heal.seq > turn.startSeq
+        && (turn.endSeq === null || heal.seq < turn.endSeq))
+      .sort((left, right) => left.seq - right.seq)[0];
+    if (candidate !== undefined) {
+      this.#matchPendingHeal(session, { type: 'user/message', seq: candidate.seq, data: { role: 'user', source: candidate.source } });
+      return;
+    }
+    if (turn.ended) this.#settlePendingHealItem(sessionId, item, 'host-self-heal-missing');
+  }
+
   /**
    * C35③：登记“待宿主自愈”的类别（agent-instructions / skill-catalog）。
-   * 窗口 = compaction/end 之后的下一个完整 turn（turn/start 绑定 → turn/end 到期）；
-   * 无下一轮到 stop 记 session-ended；重启记 restart；不设墙钟。
+   * FR-010：endSeq 是本次 compaction/end 的原始 seq；窗口=第一个 startSeq>endSeq 的完整 turn。
+   * 登记后立刻回查内存台账（处理迟到报告/连续压缩）；不设墙钟阈值，recordedAt 仅诊断。
    */
   #registerPendingHeal(session, entry) {
     const sessionId = this.#sessionKey(session);
@@ -918,19 +996,25 @@ export class CompressionGuard {
       list = [];
       this.#pendingHeals.set(sessionId, list);
     }
-    // 同一 compactionId + kind 只登记一条：一个周期内同类别可能有多份被 shadow 的规则节点，
-    // 逐条登记会产生重复 pending（真机 5 条 agent-instructions 即此），后续会重复结算。
     if (list.some((item) => item.compactionId === entry.compactionId && item.kind === entry.kind)) return;
-    list.push({ ...entry, windowTurnId: null, recordedAt: Date.now() });
+    const item = {
+      ...entry,
+      windowTurnId: null,
+      windowStartSeq: null,
+      windowEndSeq: null,
+      recordedAt: Date.now(),
+    };
+    list.push(item);
     this.#auditEvent('self-heal-pending', {
       sessionId,
-      cycle: entry.cycle,
-      compactionId: entry.compactionId,
-      kind: entry.kind,
+      cycle: item.cycle,
+      compactionId: item.compactionId,
+      kind: item.kind,
       disposition: 'pending',
       dispositionRule: 'v1',
       reason: 'awaiting-next-turn',
     });
+    this.#reconcilePendingHeal(session, item);
   }
 
   /** C35③：窗口内出现“该 kind 的非治理新节点”（user 主路径，system 兼容）→ 进 digest 分档。 */
@@ -940,7 +1024,6 @@ export class CompressionGuard {
     const list = this.#pendingHeals.get(sessionId);
     if (list === undefined || list.length === 0) return;
     const data = event?.data ?? {};
-    // user/message 的 message 就是 data；system/message 在 data.message。
     const message = event?.type === 'system/message' ? (data?.message ?? null) : data;
     const source = message?.source ?? data?.source ?? null;
     if (source === null || typeof source !== 'object') return;
@@ -948,17 +1031,32 @@ export class CompressionGuard {
     const kind = source.kind ?? null;
     if (kind === null) return;
     const seq = event?.seq;
-    // 同一 kind 可能出现多条 pending（多个压缩周期、或同一周期内同一类别被多份规则登记）。
-    // 命中时按 seqAtEnd 取最新的一条做判定；更早的视为被新周期取代，记 accepted（不记 loss）。
+    if (typeof seq !== 'number' || !Number.isFinite(seq)) return;
     const matches = [];
     for (let index = list.length - 1; index >= 0; index -= 1) {
       const item = list[index];
       if (item.kind !== kind) continue;
-      if (!(typeof seq === 'number' && seq > item.seqAtEnd)) continue;
+      const boundaryKnown = typeof item.endSeq === 'number' && Number.isFinite(item.endSeq);
+      if (boundaryKnown) {
+        if (!(seq > item.endSeq)) continue;
+        const turn = this.#firstTurnAfter(sessionId, item.endSeq);
+        if (turn !== undefined) {
+          if (!(seq > turn.startSeq && (turn.endSeq === null || seq < turn.endSeq))) continue;
+          if (item.windowTurnId === null) {
+            item.windowTurnId = turn.turn;
+            item.windowStartSeq = turn.startSeq;
+            item.windowEndSeq = turn.endSeq;
+          }
+        }
+      } else {
+        // G5：endSeq 未知时只接受已在后续 turn/start 绑定的窗口内事件；不拿任意 seq 错配。
+        if (item.windowTurnId === null) continue;
+        if (!(seq > item.windowStartSeq)) continue;
+      }
       matches.push(item);
     }
     if (matches.length === 0) return;
-    matches.sort((left, right) => (right.seqAtEnd - left.seqAtEnd) || ((right.recordedAt ?? 0) - (left.recordedAt ?? 0)));
+    matches.sort((left, right) => ((right.endSeq ?? -1) - (left.endSeq ?? -1)) || ((right.recordedAt ?? 0) - (left.recordedAt ?? 0)));
     for (const item of matches) {
       const at = list.indexOf(item);
       if (at >= 0) list.splice(at, 1);
@@ -993,8 +1091,7 @@ export class CompressionGuard {
       };
       if (kind === 'agent-instructions') {
         // 审核签发 v4：baseline 走事件级主判——窗口内出现非治理新节点即 pass。
-        // digest 只做观察（raw 复算，不 trim），match/mismatch/unreadable **一律 pass**；
-        // 禁止未经审核改成 fail，也禁止再用 reason=baseline-stale 产 loss。
+        // digest 只做观察（raw 复算，不 trim），match/mismatch/unreadable 一律 pass；不产 baseline-stale。
         const observed = this.#observeBaselineDigests(session, source);
         if (observed.hashMatch === 'mismatch') {
           this.#auditEvent('self-heal-suspect', {
@@ -1033,7 +1130,6 @@ export class CompressionGuard {
           dispositionRule: 'v1',
         });
       } else {
-        // skill-catalog：宿主无 per-entry digest，只走事件级（不引入 skills 依赖）。
         this.#auditEvent('self-heal-verified', {
           ...base,
           digest: null,
@@ -1095,6 +1191,39 @@ export class CompressionGuard {
     return { hashMatch: 'match', path: first.path, expected: first.expected, actual: first.actual };
   }
 
+  /** 单个 pending 真未自愈：写 missing + loss 并从列表移除（不吞真实损失）。 */
+  #settlePendingHealItem(sessionId, item, reason) {
+    const list = this.#pendingHeals.get(sessionId);
+    if (list === undefined) return;
+    const at = list.indexOf(item);
+    if (at < 0) return;
+    list.splice(at, 1);
+    if (list.length === 0) this.#pendingHeals.delete(sessionId);
+    this.#auditEvent('self-heal-missing', {
+      sessionId,
+      cycle: item.cycle,
+      compactionId: item.compactionId,
+      kind: item.kind,
+      reason,
+      disposition: 'unacceptable',
+      dispositionRule: 'v1',
+    });
+    this.#auditEvent('compaction-loss', {
+      sessionId,
+      compactionId: item.compactionId,
+      manual: item.manual === true,
+      trigger: item.manual === true ? 'manual' : 'auto',
+      failures: ['rule-injection'],
+      entries: 0,
+      lossClass: 'b-class-loss',
+      disposition: 'unacceptable',
+      dispositionRule: 'v1',
+      // 审核复核 a：四条结算路径的 loss 也必须带 reason，才能与 missing 对账出原因。
+      reason,
+      auditVersion: 'loss-v1.0',
+    });
+  }
+
   /** C35③：窗口到期/会话结束/重启 → 未自愈类别各自 fail + compaction-loss。 */
   #settlePendingHeals(sessionId, reason, { onlyBound = false } = {}) {
     const list = this.#pendingHeals.get(sessionId);
@@ -1104,34 +1233,7 @@ export class CompressionGuard {
     }
     const targets = onlyBound ? list.filter((item) => item.windowTurnId !== null) : [...list];
     if (targets.length === 0) return;
-    for (const item of targets) {
-      this.#auditEvent('self-heal-missing', {
-        sessionId,
-        cycle: item.cycle,
-        compactionId: item.compactionId,
-        kind: item.kind,
-        reason,
-        disposition: 'unacceptable',
-        dispositionRule: 'v1',
-      });
-      this.#auditEvent('compaction-loss', {
-        sessionId,
-        compactionId: item.compactionId,
-        manual: item.manual === true,
-        trigger: item.manual === true ? 'manual' : 'auto',
-        failures: ['rule-injection'],
-        entries: 0,
-        lossClass: 'b-class-loss',
-        disposition: 'unacceptable',
-        dispositionRule: 'v1',
-        // 审核复核 a：四条结算路径的 loss 也必须带 reason，才能与 missing 对账出原因。
-        reason,
-        auditVersion: 'loss-v1.0',
-      });
-    }
-    const remaining = list.filter((item) => !targets.includes(item));
-    if (remaining.length === 0) this.#pendingHeals.delete(sessionId);
-    else this.#pendingHeals.set(sessionId, remaining);
+    for (const item of targets) this.#settlePendingHealItem(sessionId, item, reason);
   }
 
   #settleAllPendingHeals(reason) {
@@ -1301,12 +1403,6 @@ export class CompressionGuard {
     }
   }
 
-  /**
-   * T8-1 自愈：一次回注失败不再永久关闭。
-   * - 每次失败都记 `reinjection-failed`（count=连续失败次数）；
-   * - 连续失败达到 `maxFailures` 才进入 `degraded-protection` 并跳过**下一周期**的保护写；
-   * - 下一周期仍会重试回注（用已有记忆指针），成功即写 `reinjection-recovered` 并恢复写入。
-   */
   /**
    * M1.2：按需取 tokenMeter；成功才缓存，失败不缓存 null（服务可能晚注册）。
    * 同 P2-5：真机 `ctx.tokenMeter` 可能是抛错 getter，两种取法各自 try，`ctx.get` 优先可回退。
@@ -1795,7 +1891,7 @@ export class CompressionGuard {
       tokensAfterParts: null,
       tokensShadowed: null,
       tokensSummary: null,
-      tokensInjected: null,
+      tokensInjected: 0,
       injectedEntries: 0,
       tokensDropped: 0,
       backendUsage: null,
@@ -1804,21 +1900,16 @@ export class CompressionGuard {
     };
   }
 
-  /** 一个周期一条成本记录：end 后、回注 microtask 之后写，带上估算的注入 token。 */
+  /** 一个周期一条成本记录：end 收尾 microtask 写；1.1.2 零自动回注，注入 token 恒为 0。 */
   #writeCost(state, session) {
     if (state === undefined || state.cost === undefined) return;
     const cost = state.cost;
-    if (state.reinjection?.status === 'injected' && Number.isFinite(state.reinjection.tokens)) {
-      cost.tokensInjected = state.reinjection.tokens;
-      cost.injectedEntries = state.reinjection.lines ?? 0;
-    } else if (state.reinjection?.status !== undefined) {
-      cost.tokensInjected = 0;
-      cost.injectedEntries = 0;
-    }
+    cost.tokensInjected = 0;
+    cost.injectedEntries = 0;
     const backendMeasured = cost.backendUsage !== null
       && typeof cost.backendUsage === 'object'
       && Object.keys(cost.backendUsage).length > 0;
-    const governanceEstimated = state.reinjection?.status === 'injected';
+    const governanceEstimated = false;
     const prunes = Array.isArray(state.prunes) ? state.prunes : [];
     let prunedSum = 0;
     let prunedMeasured = 0;
@@ -1884,50 +1975,6 @@ export class CompressionGuard {
     };
   }
 
-  #noteReinjectionFailure(reason) {
-    this.#reinjectionFailureStreak += 1;
-    if (!this.#degradedReasons.includes(reason)) this.#degradedReasons.push(reason);
-    if (this.#reinjectionFailureStreak >= this.#maxReinjectionFailures && !this.#protectionSuspended) {
-      this.#protectionSuspended = true;
-      this.#selection = {
-        ...this.#selection,
-        mode: 'degraded-protection',
-        reasons: [...new Set([...this.#selection.reasons, 'reinjection-suspended'])],
-      };
-      this.#auditEvent('reinjection-degraded', {
-        reason: 'max-consecutive-failures',
-        count: this.#reinjectionFailureStreak,
-      });
-      this.#logger?.warn?.(
-        `[context-governance] reinjection failed ${this.#reinjectionFailureStreak} times in a row; ` +
-        'suspending protection writes for the next cycle (reinjection will retry from existing memory)',
-      );
-    }
-  }
-
-  /** 回注成功：清连续失败计数/降级，恢复到正常选择。 */
-  #noteReinjectionRecovered() {
-    if (this.#reinjectionFailureStreak === 0 && !this.#protectionSuspended && !this.#skipProtectionThisCycle) return;
-    this.#reinjectionFailureStreak = 0;
-    this.#protectionSuspended = false;
-    this.#skipProtectionThisCycle = false;
-    this.#degradedReasons = this.#degradedReasons.filter((reason) => reason !== 'reinjection-failed');
-    this.#auditEvent('reinjection-recovered', { count: 1 });
-    this.#logger?.info?.('[context-governance] reinjection recovered; protection writes resume');
-    const next = selectMode({
-      adapter: this.#adapter,
-      eventApi: typeof this.#ctx?.on === 'function',
-      enabled: this.#enabled,
-      summaryReadability: this.#adapter.summary.readability,
-    });
-    if (this.#degradedReasons.length === 0) {
-      // 恢复后回到实际 mode（本机 adapter=none 时是 event-level，不写死 full）。
-      this.#selection = next;
-    } else {
-      this.#applySelection(next);
-    }
-  }
-
   #record(report, state) {
     const enriched = {
       ...report,
@@ -1941,7 +1988,6 @@ export class CompressionGuard {
         ? 'unavailable'
         : (report.ok === false ? 'failed' : 'ok'),
       protectionReason: state?.protectionUnavailableReason ?? null,
-      reinjected: null,
       startedAt: state?.snapshot?.capturedAt ?? null,
       lateSnapshot: state?.lateSnapshot === true,
       protectionWrite: state?.protectionWrite ?? 'not-attempted',
@@ -1961,12 +2007,17 @@ export class CompressionGuard {
         enriched.failures.map((failure) => `${failure.name}: ${failure.detail}`).join('; '),
       );
       // G2 复核：`#logger` 是宿主 ctx.logger，默认不进 diagnostics 文件；
-      // 保护失败在 armed 后会真实发生，必须在可复核的文件里留一行（只记 names，不记 detail/正文）。
+      // 保护失败必须在可复核的文件里留一行，带固定子原因 detail（verifyProtection 产生的不含正文），
+      // 供 artifact 五分支等定位；仍严禁写入消息正文/记忆内容。
       if (this.#diagnosticsLogFile !== '') {
+        const failureDetails = enriched.failures.map((failure) => {
+          const detail = String(failure.detail ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, 240);
+          return `${failure.name}: ${detail}`;
+        }).join('; ');
         appendDiagnosticLine(
           this.#diagnosticsLogFile,
           `compaction protection failed (${enriched.failures.length}): ` +
-          `${enriched.failures.map((failure) => failure.name).join(',')} compactionId=${String(enriched.compactionId ?? '')}`,
+          `${failureDetails} compactionId=${String(enriched.compactionId ?? '')}`,
         );
       }
     }
@@ -1993,25 +2044,14 @@ export class CompressionGuard {
   }
 
   #protectBeforeSummary(session, state, id) {
-    if (this.#store === null || !this.#reinjection.enabled) {
+    if (this.#store === null) {
       state.protectionWrite = 'disabled';
       return;
     }
     const storeReason = this.#store?.status?.readOnlyReason ?? null;
     if (storeReason !== null && !this.#readOnly) this.#setReadOnly(storeReason);
-    if (this.#skipProtectionThisCycle) {
-      // T8-1：连续回注失败后的一个周期暂停写入，但压缩/回注照常（回注走既有记忆指针）。
-      state.protectionWrite = 'suspended';
-      this.#auditEvent('protection-write-skipped', {
-        sessionId: state.sessionId,
-        compactionId: id,
-        reason: 'reinjection-suspended',
-        count: this.#reinjectionFailureStreak,
-      });
-      return;
-    }
     if (this.#readOnly) {
-      // T6 只读降级：不写记忆、不写 per-root 审计；压缩照常走完，回注走内存可读条目。
+      // T6 只读降级：不写记忆、不写 per-root 审计；压缩照常走完，不产生任何自动回注。
       state.protectionWrite = 'read-only';
       state.entries = [];
       state.protectionUnavailable = true;
@@ -2039,7 +2079,10 @@ export class CompressionGuard {
         cycleKey: id,
         compactionId: id,
         sessionId: state.sessionId,
-        items: built.items,
+        items: built.items.map((item, index) => ({
+          ...item,
+          ...(typeof built.meta[index]?.kind === 'string' ? { protectionKind: built.meta[index].kind } : {}),
+        })),
       });
       const durationMs = Date.now() - writeStartedAt;
       state.protectionWriteMs = durationMs;
@@ -2052,7 +2095,7 @@ export class CompressionGuard {
       this.#stats.lastProtectionWriteMs = durationMs;
       const admittedEntries = entries.filter((entry) => entry.deduped !== true);
       const dedupedEntries = entries.filter((entry) => entry.deduped === true);
-      // D-MGMT-023：ids 只记“会落盘”的条；dedupedIds 是同标题重复条（只回注、不落盘）。
+    // D-MGMT-023：ids 只记“会落盘”的条；dedupedIds 是同标题重复条（不落盘，仅留 journal/覆盖映射）。
       state.protectionWriteIds = admittedEntries.map((entry) => entry.id);
       state.protectionDedupedIds = dedupedEntries.map((entry) => entry.id);
       this.#auditEvent('protection-write', {
@@ -2104,14 +2147,6 @@ export class CompressionGuard {
   }
 
   #applySelection(next) {
-    if (this.#protectionSuspended || this.#skipProtectionThisCycle) {
-      this.#selection = {
-        ...next,
-        mode: 'degraded-protection',
-        reasons: [...new Set([...next.reasons, ...this.#degradedReasons, 'reinjection-suspended'])],
-      };
-      return;
-    }
     if (this.#selection.mode === 'degraded-protection' && this.#degradedReasons.length > 0) {
       this.#selection = {
         ...next,
@@ -2126,7 +2161,7 @@ export class CompressionGuard {
   #materializeProtection(cycleKey, state) {
     if (this.#store === null) return;
     if (state?.subagent === true) {
-      // P3 G8：子会话保护 journal 只供本周期回注，不并入持久 topics/MEMORY.md。
+      // P3 G8：子会话保护 journal 只作本周期观测/不物化，不并入持久 topics/MEMORY.md（1.1.2 起无回注）。
       this.#auditEvent('protection-materialize-skipped', {
         compactionId: cycleKey,
         reason: 'subagent',
@@ -2186,177 +2221,13 @@ export class CompressionGuard {
     this.#materializing.add(promise);
   }
 
-  #hasCycleMessage(session, cycleKey) {
-    const nodes = Array.isArray(session?.surface?.nodes) ? session.surface.nodes : [];
-    for (const seq of nodes) {
-      const event = session?.eventAt?.(seq);
-      const source = event?.data?.source;
-      if (source?.kind === REINJECTION_SOURCE_KIND && source.cycle === cycleKey) return true;
-    }
-    return false;
-  }
-
-  /**
-   * 只读模式下的回注来源：从**已可读**的记忆里取本会话的历史保护条目（不再新增写入）。
-   * 没有则返回空数组，由调用方走 `skipped-no-entries`。
-   */
-  #readOnlyPointers(sessionId) {
-    if (this.#store === null || typeof this.#store.allEntries !== 'function') return [];
-    try {
-      const needle = typeof sessionId === 'string' && sessionId !== '' ? `session:${sessionId}#` : null;
-      if (needle === null) return [];
-      const scoped = this.#store.allEntries().filter((entry) => (
-        entry !== null && typeof entry === 'object' &&
-        (entry.status === 'active' || entry.status === 'proposed') &&
-        typeof entry.source === 'string' && entry.source.startsWith(needle)
-      ));
-      return scoped.slice(-this.#reinjection.maxLines);
-    } catch (error) {
-      this.#logger?.warn?.(`[context-governance] read-only pointer lookup failed: ${String(error?.message ?? error)}`);
-      return [];
-    }
-  }
-
-  #scheduleReinjection(session, state) {
-    if (state.reinjectionScheduled === true) return;
-    state.reinjectionScheduled = true;
-    queueMicrotask(() => {
-      try {
-        this.#injectPointers(session, state);
-      } finally {
-        // S1：等回注结果写回 report 后才算 ready；不能只等 #record，否则 early 会读到 reinjected=null。
-        if (state.report !== null && state.report !== undefined && state.report.compactionId != null) {
-          this.#readyReports.add(state.report.compactionId);
-          this.#notifyReportWaiters(state.report);
-          // S1.3：同一个就绪点再通知迟到回填监听（等窗已超时的 early 靠这里补账）。
-          this.#notifyReportReady(state.report);
-        }
-      }
-    });
-  }
-
-  #injectPointers(session, state) {
-    if (this.#store === null || !this.#reinjection.enabled) {
-      state.reinjection = { status: 'disabled' };
-      return;
-    }
-    if (!Array.isArray(state.entries) || state.entries.length === 0) {
-      const fallback = (this.#readOnly || this.#skipProtectionThisCycle)
-        ? this.#readOnlyPointers(state.sessionId)
-        : [];
-      if (fallback.length === 0) {
-        state.reinjection = { status: 'skipped-no-entries' };
-        this.#stats.reinjectionSkips += 1;
-        this.#auditEvent('reinjection-skipped', {
-          sessionId: state.sessionId,
-          compactionId: state.compactionId,
-          reason: this.#skipProtectionThisCycle ? 'reinjection-suspended-no-entries' : 'no-protected-entries',
-        });
-        return;
-      }
-      state.entries = fallback;
-      state.protectionMeta = fallback.map(() => ({ kind: 'recovery-memory' }));
-      state.reinjectionReadOnly = true;
-      this.#logger?.info?.(
-        `[context-governance] ${this.#skipProtectionThisCycle ? 'suspended' : 'read-only'} reinjection: ` +
-        `${fallback.length} existing memory pointers for this session`,
-      );
-    }
-    if (this.#hasCycleMessage(session, state.compactionId)) {
-      state.reinjection = { status: 'skipped-duplicate' };
-      this.#stats.reinjectionSkips += 1;
-      this.#auditEvent('reinjection-skipped', {
-        sessionId: state.sessionId,
-        compactionId: state.compactionId,
-        reason: 'cycle-already-injected',
-      });
-      return;
-    }
-    const summaryText = state.summaryText ?? '';
-    const summaryReadable = state.summaryReadable !== false && summaryText.trim() !== '';
-    const lines = [];
-    let chars = 0;
-    const header = `[context-governance] 压缩后受保护指针（cycle ${String(state.compactionId).slice(0, 8)}，manual=${state.manual === true}）：`;
-    chars += header.length;
-    for (let index = 0; index < state.entries.length && lines.length < this.#reinjection.maxLines; index += 1) {
-      const entry = state.entries[index];
-      const meta = state.protectionMeta?.[index] ?? { kind: 'unknown' };
-      let includeTitle;
-      if (meta.kind === 'latest-user' && state.manual === true) includeTitle = true;
-      else if (!summaryReadable) includeTitle = false;
-      else includeTitle = !coveredBySummary(meta, summaryText);
-      const line = formatPointer(entry, { includeTitle, summaryReadable: true });
-      if (chars + line.length + 1 > this.#reinjection.maxChars) {
-        this.#auditEvent('reinjection-budget', {
-          sessionId: state.sessionId,
-          compactionId: state.compactionId,
-          omitted: state.entries.length - lines.length,
-        });
-        break;
-      }
-      chars += line.length + 1;
-      lines.push(line);
-    }
-    if (lines.length === 0) {
-      state.reinjection = { status: 'skipped-budget' };
-      this.#stats.reinjectionSkips += 1;
-      return;
-    }
-    const text = [header, ...lines].join('\n');
-    const message = {
-      role: 'user',
-      id: randomUUID(),
-      content: [{ type: 'text', text }],
-      source: {
-        kind: REINJECTION_SOURCE_KIND,
-        plugin: 'context-governance',
-        form: 'notice',
-        cycle: state.compactionId,
-      },
-    };
-    try {
-      const appended = session.append('user/message', message, { surfaceOp: 'append' });
-      const injectedTokens = Math.max(1, Math.ceil(text.length / 4));
-      state.reinjection = { status: 'injected', seq: appended?.seq ?? null, lines: lines.length, tokens: injectedTokens };
-      this.#stats.reinjections += 1;
-      if (state.sessionId !== null && appended?.seq !== undefined) {
-        // REQ-02：记住本次回注 seq，下一次压缩若把它 shadow 掉就记 `reinjection-shadowed`。
-        this.#lastInjection.set(state.sessionId, {
-          seq: appended.seq,
-          cycle: state.compactionId,
-          // T8-2：回注 token 优先用字符估算（宿主 tokenMeter 不测单条消息）。
-          tokens: Math.max(1, Math.ceil(text.length / 4)),
-          entries: lines.length,
-        });
-      }
-      this.#noteReinjectionRecovered();
-      this.#auditEvent('reinjection', {
-        sessionId: state.sessionId,
-        compactionId: state.compactionId,
-        manual: state.manual === true,
-        count: lines.length,
-        seq: appended?.seq ?? null,
-      });
-      if (state.report !== undefined) {
-        state.report.reinjection = state.reinjection;
-        state.report.reinjected = true;
-      }
-    } catch (error) {
-      state.reinjection = { status: 'failed', reason: String(error?.message ?? error).slice(0, 200) };
-      this.#stats.reinjectionFailures += 1;
-      this.#noteReinjectionFailure('reinjection-failed');
-      this.#auditEvent('reinjection-failed', {
-        sessionId: state.sessionId,
-        compactionId: state.compactionId,
-        reason: String(error?.message ?? error).slice(0, 300),
-        count: this.#reinjectionFailureStreak,
-      });
-      this.#logger?.warn?.(`[context-governance] reinjection failed: ${String(error?.message ?? error)}`);
-      if (state.report !== undefined) {
-        state.report.reinjection = state.reinjection;
-        state.report.reinjected = false;
-      }
-    }
+  /** 1.1.2：本周期报告完整后发布就绪；不再依赖任何回注 microtask。 */
+  #publishReportReady(state) {
+    if (state?.report === null || state?.report === undefined || state.report.compactionId == null) return;
+    this.#readyReports.add(state.report.compactionId);
+    this.#notifyReportWaiters(state.report);
+    // S1.3：同一个就绪点再通知迟到回填监听（等窗已超时的 early 靠这里补账）。
+    this.#notifyReportReady(state.report);
   }
 
   #handle(session, event) {
@@ -2370,7 +2241,7 @@ export class CompressionGuard {
           this.#logger?.warn?.(`[context-governance] ready capability hook failed: ${String(error?.message ?? error)}`);
         }
       }
-      // P1（B）:只有主根 managed；unmanaged-root / no-root 一律不观测、不保护、不回注、不写审计。
+    // P1（B）:只有主根 managed；unmanaged-root / no-root 一律不观测、不保护、不产生压缩回注、不写审计。
       // （不再有“外部会话只记 cost 行”的 R-SCOPE-2 分支；P2 起其他根改为各自纳管。）
       const scope = this.#scopeOf(session);
       if (!scope.governed) {
@@ -2392,6 +2263,8 @@ export class CompressionGuard {
       this.#lastSession = session;
       // 0.2.1 backfill：既有会话可能拿不到新的 request/context，首次事件时回填一次历史窗口。
       this.#backfillWindow(session);
+      // FR-010：先按原始事件 seq 记内存台账（无论当前有无 pending），供迟到登记回查。
+      this.#observeHealLedger(session, event);
       // T2′：替换事件必须紧跟在 compaction/prune 之后；若下一条不是它，
       // 先把尚未完成的那条按 unknown 落盘，再处理当前事件。
       const eventSessionId = this.#sessionKey(session);
@@ -2407,8 +2280,14 @@ export class CompressionGuard {
           if (key === null) return;
           const heals = this.#pendingHeals.get(key);
           if (heals !== undefined) {
-            for (const item of heals) {
-              if (item.windowTurnId === null) item.windowTurnId = event?.data?.turn ?? null;
+            for (const item of [...heals]) {
+              if (item.windowTurnId === null && typeof event?.seq === 'number'
+                && (item.endSeq === null || event.seq > item.endSeq)) {
+                item.windowTurnId = event?.data?.turn ?? null;
+                item.windowStartSeq = event.seq;
+                item.windowEndSeq = null;
+              }
+              this.#reconcilePendingHeal(session, item);
             }
           }
           return;
@@ -2466,9 +2345,6 @@ export class CompressionGuard {
             this.#writeCost(pendingCost.state, pendingCost.session);
           }
           this.#stats.starts += 1;
-          // T8-1：连续失败达到阈值后的“暂停一个周期”在这里生效；下一个 start 自动重试写入。
-          this.#skipProtectionThisCycle = this.#protectionSuspended;
-          this.#protectionSuspended = false;
           if (this.#readOnly) void this.#refreshReadOnly();
           if (this.#adapter.kind === 'none' || this.#adapter.kind === 'unknown') {
             // 加载顺序可能在 compaction 行之前：事务真正发生时再探测一次。
@@ -2534,9 +2410,7 @@ export class CompressionGuard {
             entries: early === null ? [] : early.entries,
             protectionMeta: early === null ? [] : early.meta,
             protectionWrite: early === null ? 'not-attempted' : 'early-prewrite',
-            protectionCycleKey: early === null ? null : early.cycleKey,
-            reinjectionScheduled: false,
-            report: null,
+            protectionCycleKey: early === null ? null : early.cycleKey,            report: null,
             prunes: [],
             cost: this.#newCost(event.data?.sourceCommandId != null ? 'manual' : 'auto', session),
           };
@@ -2600,9 +2474,7 @@ export class CompressionGuard {
                 protectionCycleKey: early.cycleKey,
                 // D-MGMT-023：early 通道也要参与 ids 与落盘对账。
                 protectionWriteIds: early.entries.filter((entry) => entry.deduped !== true).map((entry) => entry.id),
-                protectionDedupedIds: early.entries.filter((entry) => entry.deduped === true).map((entry) => entry.id),
-                reinjectionScheduled: false,
-                report: null,
+                protectionDedupedIds: early.entries.filter((entry) => entry.deduped === true).map((entry) => entry.id),                report: null,
                 prunes: [],
                 cost: this.#newCost(event.data?.sourceCommandId != null ? 'manual' : 'auto', session),
               };
@@ -2623,9 +2495,7 @@ export class CompressionGuard {
                 entries: [],
                 protectionMeta: [],
                 protectionWrite: 'late-start',
-                protectionCycleKey: null,
-                reinjectionScheduled: false,
-                report: null,
+                protectionCycleKey: null,                report: null,
                 prunes: [],
                 cost: this.#newCost(event.data?.sourceCommandId != null ? 'manual' : 'auto', session),
               };
@@ -2659,27 +2529,6 @@ export class CompressionGuard {
             : state.cost.tokensShadowed;
           const modelParts = [event?.data?.provider, event?.data?.model].filter((part) => typeof part === 'string' && part !== '');
           state.cost.model = modelParts.length > 0 ? modelParts.join('/') : null;
-          // REQ-02：上一次回注的指针被本次压缩 shadow 掉 → 记“回注被吞”。
-          // P3-2：优先 shadowedSeqs，缺失/不完整时用 shadowedRange 兜底。
-          const shadowedSeqs = Array.isArray(event?.data?.shadowedSeqs) ? event.data.shadowedSeqs : [];
-          const shadowedRange = event?.data?.shadowedRange;
-          const inShadowedRange = (seq) => Number.isFinite(shadowedRange?.start)
-            && Number.isFinite(shadowedRange?.end)
-            && seq >= shadowedRange.start
-            && seq <= shadowedRange.end;
-          const lastInjection = state.sessionId === null ? undefined : this.#lastInjection.get(state.sessionId);
-          if (lastInjection !== undefined && (shadowedSeqs.includes(lastInjection.seq) || inShadowedRange(lastInjection.seq))) {
-            this.#lastInjection.delete(state.sessionId);
-            this.#stats.reinjectionShadowed += 1;
-            state.cost.tokensDropped += Number.isFinite(lastInjection.tokens) ? lastInjection.tokens : 0;
-            this.#auditEvent('reinjection-shadowed', {
-              sessionId: state.sessionId,
-              compactionId: id,
-              seq: lastInjection.seq,
-              cycle: lastInjection.cycle,
-              reason: 'shadowed-by-next-compaction',
-            });
-          }
           this.#adapter = applySummaryObservation(this.#adapter, text);
           // 0.1.15：事件形态推断只用于展示/归因（inferred），不参与任何行为分支。
           const observedStyle = this.#adapter.summary.style;
@@ -2766,7 +2615,7 @@ export class CompressionGuard {
           if (state === undefined) {
             early = this.#takeEarlyForSession(session, 'end');
             if (early !== null) {
-              // start/summary 都缺口，但预写 journal 还在：至少完成物化/回注/成本落点。
+          // start/summary 都缺口，但预写 journal 还在：至少完成物化/报告/成本落点。
               state = {
                 compactionId: id,
                 sessionId: session?.id ?? null,
@@ -2785,9 +2634,7 @@ export class CompressionGuard {
                 protectionCycleKey: early.cycleKey,
                 // D-MGMT-023：early 通道也要参与 ids 与落盘对账。
                 protectionWriteIds: early.entries.filter((entry) => entry.deduped !== true).map((entry) => entry.id),
-                protectionDedupedIds: early.entries.filter((entry) => entry.deduped === true).map((entry) => entry.id),
-                reinjectionScheduled: false,
-                report: null,
+                protectionDedupedIds: early.entries.filter((entry) => entry.deduped === true).map((entry) => entry.id),                report: null,
                 prunes: [],
                 cost: this.#newCost(event.data?.sourceCommandId != null ? 'manual' : 'auto', session),
               };
@@ -2814,32 +2661,65 @@ export class CompressionGuard {
           if (state.finalized === true) return;
           state.finalized = true;
           this.#pending.delete(id);
-          // 宿主在 compaction/end 发布期仍会拒绝同步 session.append（与回注同因）。
-          // 因此把 latestUser surface 重建 + 校验整体推迟到 end 发布后的首个 microtask；
-          // 这样 rebuild 的 append 与既有回注 append 走同一安全窗口。
-          queueMicrotask(() => {
+          // 宿主在 compaction/end 发布期仍会拒绝同步 session.append；1.1.2 已无任何自动回注/重建 append，
+          // 校验与报告就绪仍在 end 发布后的首个 microtask 收尾（不阻塞宿主发布）。
+          queueMicrotask(async () => {
             try {
-          const postSurfaceBeforeRebuild = Array.isArray(session?.surface?.nodes) ? [...session.surface.nodes] : null;
-          // 用户 A：`protection.rebuild.enabled=false` 是回滚开关，latestUser 重建也跳过。
-          let rebuilt = { latestUser: null, rules: [], failures: [], skipped: [] };
-          if (this.#rebuildEnabled) {
-            rebuilt = rebuildProtectionSurface(session, state.snapshot, {
-              shadowedSeqs: shadowedSeqsOf(state.summaryEvent, state.snapshot),
-              postSurfaceNodes: postSurfaceBeforeRebuild,
+          const postSurfaceBeforeClassify = Array.isArray(session?.surface?.nodes) ? [...session.surface.nodes] : null;
+          // 1.1.2：只做纯分类委托，不重建原话、不 append 任何消息。
+          const { delegated: delegatedRules } = collectDelegatedSelfHealRules(state.snapshot, {
+            shadowedSeqs: shadowedSeqsOf(state.summaryEvent, state.snapshot),
+            postSurfaceNodes: postSurfaceBeforeClassify,
+          });
+          // FR-010：pending 在 end 收尾 microtask 立即登记（不等物化/校验完成），边界用原始 end seq。
+          for (const item of delegatedRules) {
+            if (item.kind !== 'agent-instructions' && item.kind !== 'skill-catalog') continue;
+            this.#registerPendingHeal(session, {
               compactionId: id,
-            });
-          } else {
-            this.#auditEvent('surface-rebuild-disabled', {
-              sessionId: state.sessionId,
+              kind: item.kind,
               cycle: state.protectionCycleKey ?? null,
-              compactionId: id,
-              reason: 'protection.rebuild.enabled=false',
+              manual: state.manual === true,
+              // G5：缺 seq 表示边界未知（null），不能用 -1 命中历史 turn。
+              endSeq: typeof event?.seq === 'number' && Number.isFinite(event.seq) ? event.seq : null,
             });
           }
-          if (rebuilt.failures.length > 0) {
-            this.#logger?.warn?.(`[context-governance] surface rebuild incomplete: ${rebuilt.failures.join('; ')}`);
-          }
+          // 1.1.2 不再重建 latest-user 后，latest-user-message 的既有 materialized 覆盖判据
+          // 依赖本周期保护物化已完成；等异步物化落定再 verify（不改 verifyProtection/protectionCoverage 判据）。
+          await this.flush();
           const postSurfaceNodes = Array.isArray(session?.surface?.nodes) ? [...session.surface.nodes] : null;
+          const coverageEntriesForReport = (Array.isArray(state.entries) ? state.entries : [])
+            .map((entry, index) => ({
+              id: entry?.id,
+              deduped: entry?.deduped === true,
+              kind: state.protectionMeta?.[index]?.kind ?? null,
+            }))
+            .filter((entry) => typeof entry.id === 'string' && entry.kind !== null);
+          const materializedIdsForReport = Array.isArray(state.protectionMaterialized?.ids)
+            ? [...state.protectionMaterialized.ids]
+            : [];
+          // G2：本周期新保护条被 D-MGMT-023 同标题去重时，它的内容已由既有等价条目保存；
+          // 仅当该既有条目仍在根记忆库、非 expired/deduped 时，把既有条目的 id 作为本周期覆盖证据
+          // （protection.js 的 coverage 判据/逻辑不改）。无既有目标/已过期仍不授予覆盖，宁 fail 不放过。
+          const dedupedIntoMap = state.protectionMaterialized?.dedupedInto;
+          if (dedupedIntoMap !== null && typeof dedupedIntoMap === 'object' && !Array.isArray(dedupedIntoMap)) {
+            for (const [dedupedId, targetId] of Object.entries(dedupedIntoMap)) {
+              if (typeof targetId !== 'string' || targetId === '') continue;
+              const index = Array.isArray(state.entries) ? state.entries.findIndex((entry) => entry?.id === dedupedId) : -1;
+              if (index < 0) continue;
+              const kind = state.protectionMeta?.[index]?.kind ?? null;
+              if (kind === null) continue;
+              // G2 资格收紧（复测）：只能认已物化 #entries（非 pending journal）、writer=rule 的保护条目，
+              // 状态只接受 active/proposed（排除 superseded/expired），且 target 自身 protectionKind 必须与新条目同 kind。
+              const target = this.#store?.getMaterialized?.(targetId);
+              if (target === null || target === undefined) continue;
+              if (target.writer !== 'rule') continue;
+              if (target.status !== 'active' && target.status !== 'proposed') continue;
+              if (target.deduped === true) continue;
+              if (typeof target.protectionKind !== 'string' || target.protectionKind !== kind) continue;
+              coverageEntriesForReport.push({ id: targetId, deduped: false, kind });
+              materializedIdsForReport.push(targetId);
+            }
+          }
           const report = verifyProtection({
             snapshot: state.snapshot,
             summaryEvent: state.summaryEvent,
@@ -2847,18 +2727,10 @@ export class CompressionGuard {
             postSurfaceNodes,
             // C34 作废后的遗留假 fail：摘要不是唯一凭据——已 materialize 的保护条目同类别算覆盖。
             protectionCoverage: {
-              entries: (Array.isArray(state.entries) ? state.entries : [])
-                .map((entry, index) => ({
-                  id: entry?.id,
-                  deduped: entry?.deduped === true,
-                  kind: state.protectionMeta?.[index]?.kind ?? null,
-                }))
-                .filter((entry) => typeof entry.id === 'string' && entry.kind !== null),
+              entries: coverageEntriesForReport,
               // 审核收紧：只有 materialize 结果**显式给出 ids** 才授予覆盖；
               // `protectionMaterialized` 缺失/未跑 → 一律不授予（宁 fail 不放过，真丢不能被吞）。
-              materializedIds: Array.isArray(state.protectionMaterialized?.ids)
-                ? state.protectionMaterialized.ids
-                : [],
+              materializedIds: materializedIdsForReport,
             },
             adapterKind: this.#adapter.kind,
             manual: state.manual ?? null,
@@ -2867,7 +2739,7 @@ export class CompressionGuard {
           });
           state.report = this.#record(report, state);
           // C34 作废后的口径：摘要未覆盖但已由保护条目覆盖的类别 → 不判 unacceptable，
-          // 但**保留一行可见审计**（不静默），便于真机回溯"哪类靠回注兜住"。
+          // 但**保留一行可见审计**（不静默），便于回溯"哪类按现判据由 materialized 保护记录覆盖"（G3：不表上下文无损）。
           const coveredChecks = Array.isArray(report.checks)
             ? report.checks.filter((item) => typeof item.coveredByProtection === 'string')
             : [];
@@ -2896,26 +2768,7 @@ export class CompressionGuard {
               names: explainedSkips.map((item) => item.name),
             });
           }
-          if (this.#rebuildEnabled) {
-          // C35③：被 shadow 的指令/目录类别登记“待宿主自愈”，窗口=下一轮完整 turn。
-          // 审核复核 b：登记在 `protection.rebuild.enabled` 开关之内——kill switch 关闭时 `rebuilt.delegated`
-          // 为空、不登记 pending，于是**规则自愈不可观测**（不会写 self-heal-* / compaction-loss）。
-          // 这是有意的取舍：回滚开关的语义是“整段不介入”，不是“只关重建、仍做分型审计”；见
-          // analysis/dsh-021-turn-cursor/C35③-实现与测试-20261115.md §6。
-          for (const item of rebuilt.delegated) {
-            if (item.kind !== 'agent-instructions' && item.kind !== 'skill-catalog') continue;
-            this.#registerPendingHeal(session, {
-              compactionId: id,
-              kind: item.kind,
-              cycle: state.protectionCycleKey ?? null,
-              manual: state.manual === true,
-              seqAtEnd: Array.isArray(session?.surface?.nodes)
-                ? session.surface.nodes.reduce((max, seq) => (typeof seq === 'number' && seq > max ? seq : max), -1)
-                : -1,
-            });
-          }
-          // C34 死代码已删：system 规则不再重建，`rebuilt.skipped` 恒空，故不再写
-          // `surface-rebuild-skipped`、不再登记 v3b pending；未承接的保护失败即时 unacceptable。
+          // C34 死代码已删：system 规则不再重建；未承接的保护失败即时 unacceptable。
           const immediateFailures = [];
           for (const failure of report.failures) {
             if (!['latest-user-message', 'batch-list', 'rollback-point', 'rule-injection'].includes(failure.name)) continue;
@@ -2943,27 +2796,6 @@ export class CompressionGuard {
             });
           }
           // pending 期间不计入“已保护/已通过”：报告显式标 pending，acceptedSeqs 为空。
-          // C34 删后 skipped 恒空 → 本段不再触发（保留判据以免遗漏未来 skip 来源）。
-          } else {
-            // 回滚开关关闭：回到 1.0.3 旧口径（无分型字段，failures 列表不变）。
-            const protectedFailures = report.failures
-              .map((failure) => failure.name)
-              .filter((name) => ['latest-user-message', 'batch-list', 'rollback-point', 'rule-injection'].includes(name));
-            if (protectedFailures.length > 0) {
-              const manual = state.manual === true;
-              this.#auditEvent('compaction-loss', {
-                sessionId: state.sessionId,
-                compactionId: id,
-                ...(state.protectionUnavailable === true ? { protection: 'unavailable' } : {}),
-                manual,
-                trigger: manual ? 'manual' : 'auto',
-                ...(state.manual === null ? { reason: 'late-mount' } : {}),
-                failures: protectedFailures,
-                entries: state.entries?.length ?? 0,
-                auditVersion: 'loss-v1.0',
-              });
-            }
-          }
           this.#completedCycles.add(id);
           this.#completedOrder.push(id);
           while (this.#completedOrder.length > 200) {
@@ -2974,7 +2806,6 @@ export class CompressionGuard {
               ? new Date(event.time).toISOString()
               : this.#now().toISOString();
           }
-          this.#scheduleReinjection(session, state);
           if (state.subagent === true && state.protectionCycleKey !== null && state.protectionCycleKey !== undefined) {
             const cycleKey = state.protectionCycleKey;
             queueMicrotask(async () => {
@@ -2994,7 +2825,7 @@ export class CompressionGuard {
               }
             });
           }
-          // T8-2/M1.2：回注 microtask 之后写成本记录（同一周期一条）。
+          // T8-2/M1.2：收尾 microtask 写成本记录（同一周期一条）。
           // tokenMeter 可用 → 立即写；不可用 → 等 compaction/end 后第一条
           // assistant/message 的 usage 补齐 tokensAfter；等不到则由 stop/新周期冲刷为 null + none。
           const sessionKey = this.#sessionKey(session);
@@ -3016,6 +2847,8 @@ export class CompressionGuard {
               this.#logger?.warn?.(`[context-governance] cost audit failed: ${String(error?.message ?? error)}`);
             }
           });
+          // S1：报告已在 #record 完整生成；不再等任何回注 microtask，直接就绪通知 early 等待者。
+          this.#publishReportReady(state);
             } catch (error) {
               this.#stats.observerErrors += 1;
               this.#logger?.warn?.(`[context-governance] compaction finalize error: ${String(error?.message ?? error)}`);

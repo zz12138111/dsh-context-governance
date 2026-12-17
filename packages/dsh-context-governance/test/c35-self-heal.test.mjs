@@ -95,7 +95,11 @@ async function runGuard({ auditFile } = {}) {
   session.surface.nodes = [...built.postSurface];
   handler(session, eventOf(built, 'compaction/end'));
   await new Promise((resolve) => setTimeout(resolve, 20));
-  const maxSurfaceSeq = Math.max(...session.surface.nodes);
+  // 1.1.2 起零自动回注：surface 不再被插件追加 seq；宿主下个 turn/自愈事件 seq 必须大于 compaction/end 的原始 seq。
+  const maxSurfaceSeq = Math.max(
+    ...session.surface.nodes,
+    ...built.events.filter((item) => item.type === 'compaction/end').map((item) => item.seq),
+  );
   const cleanup = async () => {
     await guard.flush().catch(() => {});
     guard.stop();
@@ -459,7 +463,7 @@ test('rc.2 同类别多份规则只登记一条 pending，命中只产一条 ver
     const pending = audits.filter((item) => item.event === 'self-heal-pending');
     assert.equal(pending.length, 2, '每个 kind 只登记一条');
     assert.deepEqual(pending.map((item) => item.details.kind).sort(), ['agent-instructions', 'skill-catalog']);
-    const maxSeq = Math.max(...session.surface.nodes);
+    const maxSeq = Math.max(...session.surface.nodes, ...built.events.filter((item) => item.type === 'compaction/end').map((item) => item.seq));
     handler(session, hostHeal(session, maxSeq + 1, { kind: 'agent-instructions' }));
     handler(session, hostHeal(session, maxSeq + 2, { kind: 'skill-catalog' }));
     const verified = audits.filter((item) => item.event === 'self-heal-verified');

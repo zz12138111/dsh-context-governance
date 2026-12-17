@@ -112,6 +112,8 @@ function runCycle(ctx, session, built) {
 
 async function flush() {
   for (let index = 0; index < 4; index += 1) await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  for (let index = 0; index < 4; index += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
 async function readAudit(store) {
@@ -150,7 +152,7 @@ function pointerIds(text) {
     .filter(Boolean);
 }
 
-test('S1 压缩后接续不重问：最新用户消息有指针且下一轮可见', async () => {
+test('S1 压缩后写记忆但零自动回注：最新用户消息进记忆可按 ID 查，session 无新增消息', async () => {
   await withStore(async (store) => {
     const ctx = makeCtx();
     const guard = new CompressionGuard({ resolveScope: () => ({ mode: 'single-root', root: 'test-root', cwd: '', governed: true, skipReason: null, unattributed: false }), ctx, hostVersion: '0.2.1-rc.3', store, logger: ctx.logger });
@@ -160,22 +162,19 @@ test('S1 压缩后接续不重问：最新用户消息有指针且下一轮可�
     const session = liveSession(built);
     runCycle(ctx, session, built);
     await flush();
+    await guard.flush();
+    await flush();
 
-    const [injected] = injectedOf(session);
-    assert.ok(injected, 'S1 失败：没有回注消息');
-    const text = injected.data.content.map((block) => block.text).join('\n');
     const latest = queryAll(store, { text: '继续', limit: 10 }).find((entry) => entry.title.includes('最新一条用户消息'));
     assert.ok(latest, 'S1 失败：最新用户消息没有进记忆');
-    assert.ok(text.includes(latest.id), 'S1 失败：回注没有该指针');
-    assert.ok(pointerLines(text).length >= 1, 'S1 失败：回注格式不是指针行');
-    // 详情不回注：正文里的换行/长句不应出现
-    assert.ok(text.includes('最新一条用户消息'), 'S1 失败：看不出最后一句');
-    assert.ok(text.length <= 900, 'S1 失败：回注超预算');
+    assert.equal(queryAll(store, { ids: [latest.id] }).length, 1, 'S1：可按 ID 主动查回');
+    assert.equal(injectedOf(session).length, 0, 'S1：1.1.2 不得自动回注任何消息');
+    assert.equal(session.appended.length, 0);
     guard.stop();
   });
 });
 
-test('S2 批次进度接上：511/958 有指针、可按 ID 找回', async () => {
+test('S2 批次进度写入记忆可按 ID 找回；1.1.2 不自动回注', async () => {
   await withStore(async (store) => {
     const ctx = makeCtx();
     const guard = new CompressionGuard({ resolveScope: () => ({ mode: 'single-root', root: 'test-root', cwd: '', governed: true, skipReason: null, unattributed: false }), ctx, hostVersion: '0.2.1-rc.3', store, logger: ctx.logger });
@@ -184,13 +183,14 @@ test('S2 批次进度接上：511/958 有指针、可按 ID 找回', async () =>
     const session = liveSession(built);
     runCycle(ctx, session, built);
     await flush();
+    await guard.flush();
+    await flush();
     const batch = queryAll(store, { text: '511/958', limit: 10 });
     assert.ok(batch.length >= 1, 'S2 失败：批次条目没进记忆');
-    const [injected] = injectedOf(session);
-    const text = injected?.data.content.map((block) => block.text).join('\n') ?? '';
-    assert.ok(text.includes(batch[0].id), 'S2 失败：回注没有批次指针');
     const found = queryAll(store, { ids: [batch[0].id] })[0];
     assert.match(found.title, /511\/958/);
+    assert.equal(injectedOf(session).length, 0, 'S2：不再自动回注批次指针');
+    assert.equal(session.appended.length, 0);
     guard.stop();
   });
 });
@@ -260,7 +260,7 @@ test('S3c next() 返回 undefined：header 必须原样返回，不得 fabricate
   });
 });
 
-test('S4-A 自动压缩 5 类零丢失（可恢复、回注全 ID）', async () => {
+test('S4-A 自动压缩：保护写入与记忆保留（5 类可主动查），零自动回注', async () => {
   await withStore(async (store) => {
     const ctx = makeCtx();
     const guard = new CompressionGuard({ resolveScope: () => ({ mode: 'single-root', root: 'test-root', cwd: '', governed: true, skipReason: null, unattributed: false }), ctx, hostVersion: '0.2.1-rc.2', store, logger: ctx.logger });
@@ -269,19 +269,23 @@ test('S4-A 自动压缩 5 类零丢失（可恢复、回注全 ID）', async () 
     const session = liveSession(built);
     runCycle(ctx, session, built);
     await flush();
+    await guard.flush();
+    await flush();
     assert.equal(guard.status.lastReport.protection, 'ok', 'S4-A 失败：自动压缩保护有失败项');
-    assert.equal(guard.status.lastReport.reinjected, true, 'S4-A 失败：回注字段应为 true');
-    const [injected] = injectedOf(session);
-    assert.ok(injected, 'S4-A 失败：没有回注');
-    const text = injected.data.content.map((block) => block.text).join('\n');
-    const ids = pointerIds(text);
-    assert.ok(ids.length >= 3, `S4-A 失败：回注 ID 太少 (${ids.length})`);
-    for (const id of ids) assert.ok(queryAll(store, { ids: [id] }).length === 1, `S4-A 失败：${id} 找回失败`);
+    assert.equal('reinjected' in guard.status.lastReport, false, 'S4-A：报告不再有 reinjected 正向字段');
+    assert.equal(injectedOf(session).length, 0, 'S4-A 失败：不得自动回注');
+    assert.equal(session.appended.length, 0);
+    const kept = queryAll(store);
+    assert.ok(kept.length >= 3, `S4-A：保护条目应写入记忆（现 ${kept.length} 条）`);
+    for (const entry of kept) {
+      assert.equal(queryAll(store, { ids: [entry.id] }).length, 1, `S4-A 失败：${entry.id} 找回失败`);
+    }
+    assert.equal(guard.status.stats.protectionWrites, 1);
     guard.stop();
   });
 });
 
-test('S4-M 手动压缩（真实样本）：latest/rule 重建后不再写 loss，指针可回', async () => {
+test('S4-M 手动压缩（真实样本）：1.1.2 无原话/规则重建、零自动回注，保护写入/记忆保留且不写 loss', async () => {
   const fixture = JSON.parse(await fs.readFile(path.join(FIXTURES, 'replay-compaction-manual.json'), 'utf8'));
   assert.equal(fixture.meta.manual, true);
   assert.equal(fixture.meta.synthetic, false);
@@ -300,23 +304,23 @@ test('S4-M 手动压缩（真实样本）：latest/rule 重建后不再写 loss�
     session.surface.nodes = [...fixture.preSurface, checkpoint.seq];
     ctx.handlers[0].handler(session, end);
     await flush();
+    await guard.flush();
+    await flush();
 
     const audit = await readAudit(store);
     assert.ok(guard.status.lastReport !== null, 'S4-M 失败：报告缺失');
     assert.equal(audit.some((entry) => entry.event === 'compaction-loss'), false, 'latest/rule 重建后不得再写 loss');
     assert.equal(audit.some((entry) => entry.event === 'manual-compaction-loss'), false, '旧事件名不得新写');
-    const [injected] = injectedOf(session);
-    assert.ok(injected, 'S4-M 失败：没有回注');
-    const text = injected.data.content.map((block) => block.text).join('\n');
-    assert.match(text, /manual=true/, 'S4-M 失败：回注没标明手动');
-    assert.ok(pointerLines(text).length >= 1, 'S4-M 失败：没有指针行');
-    const ids = pointerIds(text);
-    for (const id of ids) assert.ok(queryAll(store, { ids: [id] }).length === 1, `S4-M 失败：${id} 找不回`);
+    assert.equal(injectedOf(session).length, 0, 'S4-M 失败：不得自动回注');
+    assert.equal(session.appended.length, 0, 'S4-M：不重建任何原话/规则副本');
+    assert.ok(audit.some((entry) => entry.event === 'protection-write'), 'S4-M：保护写入仍在');
+    assert.ok(audit.some((entry) => entry.event === 'protection-materialized'), 'S4-M：保护物化仍在');
+    assert.ok(queryAll(store).length >= 1, 'S4-M：MEM 写入/记录保留，可主动查询');
     guard.stop();
   });
 });
 
-test('S4-I 幂等：重复 start/end 不重复写/注', async () => {
+test('S4-I 幂等：重复 start/end 不重复写入；1.1.2 零自动回注', async () => {
   await withStore(async (store) => {
     const ctx = makeCtx();
     const guard = new CompressionGuard({ resolveScope: () => ({ mode: 'single-root', root: 'test-root', cwd: '', governed: true, skipReason: null, unattributed: false }), ctx, hostVersion: '0.2.1-rc.2', store, logger: ctx.logger });
@@ -325,19 +329,24 @@ test('S4-I 幂等：重复 start/end 不重复写/注', async () => {
     const session = liveSession(built);
     runCycle(ctx, session, built);
     await flush();
+    await guard.flush();
+    await flush();
     const handler = ctx.handlers[0].handler;
     handler(session, eventOf(built, 'compaction/start'));
     handler(session, eventOf(built, 'compaction/summary'));
     handler(session, eventOf(built, 'compaction/end'));
     await flush();
+    await guard.flush();
+    await flush();
     const audit = await readAudit(store);
     assert.ok(audit.some((entry) => entry.event === 'duplicate-cycle-start'), 'S4-I 失败：重复周期没有审计');
-    assert.equal(injectedOf(session).length, 1, 'S4-I 失败：重复回注');
+    assert.equal(injectedOf(session).length, 0, 'S4-I：不得自动回注');
+    assert.equal(session.appended.length, 0);
     guard.stop();
   });
 });
 
-test('S4-F 写不进/注不进：按阈值降级，下一周期暂停写入并尝试回注', async () => {
+test('S4-F 1.1.2：旧 reinjection.maxFailures/append 失败不再回注、不再降级或暂停保护写入', async () => {
   await withStore(async (store) => {
     const ctx = makeCtx();
     const guard = new CompressionGuard({ resolveScope: () => ({ mode: 'single-root', root: 'test-root', cwd: '', governed: true, skipReason: null, unattributed: false }),
@@ -346,21 +355,27 @@ test('S4-F 写不进/注不进：按阈值降级，下一周期暂停写入并�
     guard.start();
     const built = buildCompaction({ before: healthyMessages(), summary: FIVE_SECTION_SUMMARY, start: 2, end: 11 });
     const session = liveSession(built);
-    session.append = () => { throw new Error('append rejected'); };
+    let appendCalls = 0;
+    session.append = () => { appendCalls += 1; throw new Error('append rejected'); };
     runCycle(ctx, session, built);
     await flush();
+    await guard.flush();
+    await flush();
     const audit = await readAudit(store);
-    assert.ok(audit.some((entry) => entry.event === 'reinjection-failed'), 'S4-F 失败：缺 reinjection-failed');
-    assert.ok(audit.some((entry) => entry.event === 'reinjection-degraded'), 'S4-F 失败：缺 reinjection-degraded');
-    assert.equal(guard.mode, 'degraded-protection');
+    assert.equal(appendCalls, 0, '1.1.2 不再有自动回注/重建 append');
+    assert.equal(audit.some((entry) => /^reinjection/.test(entry.event)), false, '不得产生任何 reinjection* 事件');
+    assert.equal(guard.mode === 'degraded-protection', false, '旧回注失败不得再让 mode 降级');
+    assert.equal(guard.status.stats.protectionWrites, 1, '保护写入照常，不受旧回注配置影响');
     const built2 = buildCompaction({ compactionId: 'cmp-2', startSeq: 200, summarySeq: 201, checkpointSeq: 202, endSeq: 203, before: healthyMessages(), summary: FIVE_SECTION_SUMMARY, start: 2, end: 11 });
-    const session2 = liveSession(built2);
+    const session2 = liveSession(built2, 'session-t7-second');
     runCycle(ctx, session2, built2);
     await flush();
+    await guard.flush();
+    await flush();
     const audit2 = await readAudit(store);
-    assert.ok(audit2.some((entry) => entry.event === 'protection-write-skipped' && entry.compactionId === 'cmp-2' && entry.reason === 'reinjection-suspended'), 'S4-F 失败：降级周期仍写新保护');
-    assert.equal(session2.appended.length, 1, 'S4-F 失败：降级周期没有尝试回注');
-    assert.ok(audit2.some((entry) => entry.event === 'reinjection-recovered'), 'S4-F 失败：未自愈');
+    assert.equal(audit2.some((entry) => entry.event === 'protection-write-skipped' && entry.reason === 'reinjection-suspended'), false, '不得再暂停保护写入');
+    assert.equal(session2.appended.length, 0, '不得回注');
+    assert.equal(guard.status.stats.protectionWrites, 2, '第二周期仍保护写入');
     guard.stop();
   });
 });
@@ -373,6 +388,8 @@ test('S4-AUD 审计只含白名单字段，不落正文/路径/数字标题', as
     const built = buildCompaction({ before: healthyMessages(), summary: FIVE_SECTION_SUMMARY, start: 2, end: 11 });
     const session = liveSession(built);
     runCycle(ctx, session, built);
+    await flush();
+    await guard.flush();
     await flush();
     const raw = await fs.readFile(path.join(store.rootDir, 'audit.jsonl'), 'utf8');
     for (const needle of ['最新一条用户消息', '继续。', '511/958', 'D:\\\\backup', 'pre-t3.zip']) {
@@ -412,7 +429,7 @@ test('S4-R 崩溃恢复：journal 残留时重开 store 自动物化', async () 
   }
 });
 
-test('S5 摘要不可读：只回注 ID+状态，不带标题', async () => {
+test('S5 摘要不可读：仍保护写入记忆、报告 degraded；1.1.2 不回注任何 ID/状态/标题', async () => {
   await withStore(async (store) => {
     const ctx = makeCtx();
     const guard = new CompressionGuard({ resolveScope: () => ({ mode: 'single-root', root: 'test-root', cwd: '', governed: true, skipReason: null, unattributed: false }), ctx, hostVersion: '0.2.1-rc.3', store, logger: ctx.logger });
@@ -421,15 +438,12 @@ test('S5 摘要不可读：只回注 ID+状态，不带标题', async () => {
     const session = liveSession(built);
     runCycle(ctx, session, built);
     await flush();
-    const [injected] = injectedOf(session);
-    assert.ok(injected, 'S5 失败：没有回注');
-    const text = injected.data.content.map((block) => block.text).join('\n');
-    assert.equal(pointerLines(text).length >= 1, true);
-    assert.equal(text.includes('最新一条用户消息'), false, 'S5 失败：摘要不可读却带了标题');
-    assert.equal(text.includes('批次'), false, 'S5 失败：摘要不可读却带了标题');
-    const ids = pointerIds(text);
-    for (const id of ids) assert.match(id, /^MEM-/);
+    await guard.flush();
+    await flush();
     assert.equal(guard.status.lastReport.degraded, true);
+    assert.equal(injectedOf(session).length, 0, 'S5：1.1.2 不得自动回注');
+    assert.equal(session.appended.length, 0);
+    assert.ok(queryAll(store).length >= 1, 'S5：保护写入的 MEM 记录仍在，可主动按 ID 查');
     guard.stop();
   });
 });
@@ -464,7 +478,7 @@ test('S7 版本单一来源：PLUGIN_VERSION 等于 package.json，且源码不�
   assert.equal(/PLUGIN_VERSION\s*=\s*['"]\d/.test(source), false, 'PLUGIN_VERSION 仍有手写字面量');
 });
 
-test('REQ-02 回注被吞：下一次压缩 shadow 掉回注 seq → reinjection-shadowed 审计', async () => {
+test('REQ-02 改判 1.1.2：连续压缩不再产生回注/回注被吞审计（无 reinjection-shadowed、无 reinjection seq）', async () => {
   await withStore(async (store) => {
     const ctx = makeCtx();
     const guard = new CompressionGuard({ resolveScope: () => ({ mode: 'single-root', root: 'test-root', cwd: '', governed: true, skipReason: null, unattributed: false }), ctx, hostVersion: '0.2.1-rc.3', store, logger: ctx.logger });
@@ -473,10 +487,11 @@ test('REQ-02 回注被吞：下一次压缩 shadow 掉回注 seq → reinjection
     const session = liveSession(built);
     runCycle(ctx, session, built);
     await flush();
-    const [injected] = injectedOf(session);
-    assert.ok(injected, 'REQ-02 前置：本次没有回注');
+    await guard.flush();
+    await flush();
+    assert.equal(injectedOf(session).length, 0, 'REQ-02 前置：1.1.2 本轮零回注');
+    assert.equal(session.appended.length, 0);
 
-    // 第二次压缩把上一次回注 seq 包含进 shadowedSeqs
     const built2 = buildCompaction({
       compactionId: 'cmp-shadow',
       startSeq: 300,
@@ -487,7 +502,7 @@ test('REQ-02 回注被吞：下一次压缩 shadow 掉回注 seq → reinjection
       summary: FIVE_SECTION_SUMMARY,
       start: 2,
       end: 11,
-      shadowedSeqs: [injected.seq],
+      shadowedSeqs: [102],
     });
     const session2 = liveSession(built2);
     const handler = ctx.handlers[0].handler;
@@ -495,11 +510,8 @@ test('REQ-02 回注被吞：下一次压缩 shadow 掉回注 seq → reinjection
     handler(session2, eventOf(built2, 'compaction/summary'));
     await flush();
     const audit = await readAudit(store);
-    const shadowed = audit.find((entry) => entry.event === 'reinjection-shadowed');
-    assert.ok(shadowed, 'REQ-02 失败：缺 reinjection-shadowed 审计');
-    assert.equal(shadowed.seq, injected.seq);
-    assert.equal(shadowed.compactionId, 'cmp-shadow');
-    assert.equal(guard.status.stats.reinjectionShadowed, 1);
+    assert.equal(audit.some((entry) => /^reinjection/.test(entry.event)), false, '1.1.2 不得有回注/回注被吞审计');
+    assert.equal('reinjectionShadowed' in guard.status.stats, false);
     guard.stop();
   });
 });

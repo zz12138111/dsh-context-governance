@@ -1,7 +1,7 @@
 /**
  * P2：每根 memory store 池（懒打开、refCount、TTL、每根 audit、统一 close）。
  *
- * 只负责“记忆/审计/锁”的按根生命周期；不碰 P3 的保护/回注/header/提前压。
+ * 只负责“记忆/审计/锁”的按根生命周期；不碰 P3 的保护写入/header/提前压（1.1.2 起无压缩自动回注）。
  */
 import path from 'node:path';
 

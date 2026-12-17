@@ -97,6 +97,7 @@ test('D-MGMT-023 ①：同标题去重前移到 protectSync——journal 仍留�
     assert.equal(result.ids.length, 1);
     assert.equal(result.dedupedIds.length, 1);
     assert.equal(result.dedupedIds[0], cycle[1].id);
+    assert.equal(result.dedupedInto[cycle[1].id], cycle[0].id, 'G2：deduped 条记录其等价的已落盘保护条 id');
     assert.equal(store.allEntries().filter((entry) => entry.title.startsWith('规则在场')).length, 1);
     // ids 与落盘逐条对账：moved 记的每个 id 都能在 store 里解析。
     for (const id of result.ids) {

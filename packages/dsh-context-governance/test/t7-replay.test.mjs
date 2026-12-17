@@ -65,6 +65,8 @@ function replaySession(fixture) {
 
 async function flush() {
   for (let index = 0; index < 4; index += 1) await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  for (let index = 0; index < 4; index += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
 test('T7-R1 真实压缩回放：start/summary/checkpoint/end 全程无抛错，保护与审计落地', async () => {
@@ -93,6 +95,8 @@ test('T7-R1 真实压缩回放：start/summary/checkpoint/end 全程无抛错，
       handler(session, end);
     });
     await flush();
+    await guard.flush().catch(() => {});
+    await flush();
 
     const status = guard.status;
     assert.equal(status.stats.starts, 1);
@@ -101,11 +105,12 @@ test('T7-R1 真实压缩回放：start/summary/checkpoint/end 全程无抛错，
     assert.equal(status.stats.protectionWrites, 1);
     assert.ok(status.lastReport !== null, 'replay must produce a report');
     const injected = session.appended.filter((item) => item.data?.source?.kind === 'plugin:context-governance');
-    assert.equal(injected.length, 1, 'replay must reinject pointers');
+    assert.equal(injected.length, 0, '1.1.2 replay must not auto-reinject');
+    assert.equal(session.appended.length, 0, '1.1.2 replay must append nothing');
     const audit = (await fs.readFile(path.join(rootDir, 'audit.jsonl'), 'utf8'))
       .split('\n').filter(Boolean).map((line) => JSON.parse(line));
     assert.ok(audit.some((entry) => entry.event === 'protection-write'));
-    assert.ok(audit.some((entry) => entry.event === 'reinjection'));
+    assert.equal(audit.some((entry) => entry.event === 'reinjection'), false);
     guard.stop();
   } finally {
     await store.close().catch(() => {});

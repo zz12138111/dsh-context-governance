@@ -31,7 +31,7 @@ const WRITE_DESCRIPTION = [
 
 const QUERY_DESCRIPTION = [
   'Read project memory: list index rows (id/status/type/title) or fetch full details by ids.',
-  'Use ids when you need the detail behind a re-injected pointer; filters search title and detail.',
+  'When ids are supplied, the session pointer library is checked first; the governing root memory store is also queried read-only for ids it cannot return (protected MEM entries included).',
   'Details are returned ONLY when ids are supplied.',
 ].join(' ');
 
@@ -451,7 +451,47 @@ export function createMemoryTools(store, options = {}) {
               title: entry.title ?? '',
               detail: entry.summary ?? '',
             }));
-            return { count: entries.length, entries };
+            if (ids === null || ids.length === 0) return { count: entries.length, entries };
+            // 1.1.2 G1：压缩保护条目只写根 MemoryStore（不是会话指针库）。显式按 ID 查询时，
+            // 指针库先查；指针库没有的 ID 再对本会话根库做只读合并（不改 listing / mem_write 的指针优先语义）。
+            const found = new Set(entries.map((entry) => entry.id));
+            const missingIds = ids.filter((id) => !found.has(id));
+            if (missingIds.length > 0) {
+              let resolution = null;
+              try {
+                resolution = await resolveStore(exec);
+                if (resolution?.ok === true && resolution.store !== null && typeof resolution.store?.query === 'function') {
+                  const merged = resolution.store.query({
+                    ids: missingIds,
+                    ...(args?.type === undefined ? {} : { type: args.type }),
+                    ...(args?.status === undefined ? {} : { status: args.status }),
+                    ...(args?.text === undefined ? {} : { text: args.text }),
+                    ...(args?.limit === undefined ? {} : { limit: args.limit }),
+                  });
+                  for (const entry of Array.isArray(merged?.entries) ? merged.entries : []) {
+                    if (found.has(entry.id)) continue;
+                    // MemoryStore.query({ids}) 分支目前只过滤 type/status，不过滤 text；根补缺按同一 title/detail 关键词口径补做。
+                    if (needle !== '' && !`${entry.title ?? ''}\n${String(entry.detail ?? '')}`.toLowerCase().includes(needle)) continue;
+                    found.add(entry.id);
+                    entries.push({
+                      id: entry.id,
+                      status: entry.status,
+                      type: entry.type,
+                      title: entry.title,
+                      detail: entry.detail ?? '',
+                    });
+                  }
+                }
+              } catch {
+                // 根不可用/未纳管时保留指针库已有结果；不把无根错误变成新的查询拒绝路径。
+              } finally {
+                releaseQuietly(resolution);
+              }
+            }
+            // 显式 ids 的结果（指针+根合并后）统一套 limit，避免混合 ids + limit 返回超过上限。
+            const limit = Math.min(Math.max(Number(args?.limit ?? 20) || 20, 1), 100);
+            const limitedEntries = entries.slice(0, limit);
+            return { count: limitedEntries.length, entries: limitedEntries };
           }
           let resolution = null;
           try {

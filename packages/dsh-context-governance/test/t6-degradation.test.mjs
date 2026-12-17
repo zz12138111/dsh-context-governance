@@ -83,6 +83,8 @@ function runCycle(ctx, session, built) {
 
 async function flush() {
   for (let index = 0; index < 4; index += 1) await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  for (let index = 0; index < 4; index += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
 /** 等一个异步恢复条件成立（最多 1s），避免依赖固定 tick 数。 */
@@ -160,6 +162,8 @@ test('T6-audit-failure：审计追加失败只告警，压缩周期照常完成'
     const session = liveSession(built);
     assert.doesNotThrow(() => runCycle(ctx, session, built));
     await flush();
+    await guard.flush().catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 10));
     const status = guard.status;
     assert.ok(status.lastReport !== null, 'cycle must still finish');
     assert.ok(status.stats.auditWriteFailures > 0, 'audit failure must be counted');
@@ -284,7 +288,7 @@ test('T6-cycle-interrupted：同会话新 start 未 end → cycle-interrupted；
   });
 });
 
-test('T6-readonly-reinject：只读时仍可从既有记忆回注指针，不写新记忆/审计', async () => {
+test('1.1.2 T6-readonly：只读时不再自动回注既有记忆指针，不写新记忆/审计，既有条目仍可查', async () => {
   const rootDir = await tempDir();
   const seed = await MemoryStore.open({ rootDir, project: 'test-project' });
   const sessionId = 'session-t6-readonly';
@@ -315,9 +319,9 @@ test('T6-readonly-reinject：只读时仍可从既有记忆回注指针，不写
     runCycle(ctx, session, built);
     await flush();
     const injected = session.appended.filter((item) => item.data?.source?.kind === 'plugin:context-governance');
-    assert.equal(injected.length, 1, 'read-only mode must still reinject existing pointers');
-    const text = injected[0].data.content.map((block) => block.text).join('\n');
-    assert.ok(text.includes(seedEntry.id), 'pointer text must carry the existing entry id');
+    assert.equal(injected.length, 0, '1.1.2 零自动回注：只读也不再回注既有指针');
+    assert.equal(session.appended.length, 0);
+    assert.ok(store.allEntries().some((entry) => entry.id === seedEntry.id), '既有记忆条目仍保留、可按 ID 查询');
     assert.equal(guard.status.stats.protectionWrites, 0);
     assert.equal(await fs.stat(path.join(rootDir, 'audit.jsonl')).then(
       async () => (await fs.readFile(path.join(rootDir, 'audit.jsonl'), 'utf8')).length,
