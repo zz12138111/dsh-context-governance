@@ -342,9 +342,37 @@ export function shadowedSeqsOf(summaryEvent, snapshot) {
 }
 
 /**
+ * 规则快照的丢失分类。`verifyProtection` 只看被 summary 明示 shadow 的规则；
+ * pending 观察额外保留“快照有但终态不再可见”的消失支（`includeVanished:true`）。
+ * 两类共用同一保留判断：已有 seq 更大、同 kind、未被 shadow 且终态仍可见的副本，
+ * 就不是待宿主自愈的 lost rule（较新副本若自身也被 shadow，则不能豁免旧副本）。
+ */
+function classifyLostRules(snapshot, {
+  shadowedSeqs = [],
+  postSurfaceNodes = null,
+  includeVanished = false,
+} = {}) {
+  const shadowedSet = new Set(shadowedSeqs);
+  const afterSet = new Set(Array.isArray(postSurfaceNodes) ? postSurfaceNodes : snapshot.nodes);
+  const shadowedRules = snapshot.rules.filter((rule) => shadowedSet.has(rule.seq));
+  const candidates = includeVanished
+    ? snapshot.rules.filter((rule) => shadowedSet.has(rule.seq) || !afterSet.has(rule.seq))
+    : shadowedRules;
+  const hasNewerRetained = (rule) => {
+    const kind = rule.kind ?? rule.source?.kind;
+    return snapshot.rules.some((candidate) => candidate.seq > rule.seq &&
+      (candidate.kind ?? candidate.source?.kind) === kind &&
+      !shadowedSet.has(candidate.seq) &&
+      afterSet.has(candidate.seq));
+  };
+  return { shadowedRules, lostRules: candidates.filter((rule) => !hasNewerRetained(rule)) };
+}
+
+/**
  * 1.1.2 压缩路径零自动回注：压缩后不重建 latest-user、不 append 任何消息（连旧 surface-rebuild 也砍）；不涉及既有 memoryHeader。
- * 只对 shadowed/缺失的规则做纯分类委托（delegated → host-self-heal），由 runtime 登记
+ * 只对真正丢失/缺失的规则做纯分类委托（delegated → host-self-heal），由 runtime 登记
  * self-heal pending 观察宿主下一完整 turn 是否重注 agent-instructions / skill-catalog。
+ * 有较新同 kind 可见副本的旧修订版不登记；宿主本来就不重放它们。
  * 不接收 session，不读正文，不改 snapshot，不写审计，不产生任何会话事件。
  */
 export function collectDelegatedSelfHealRules(snapshot, {
@@ -353,14 +381,15 @@ export function collectDelegatedSelfHealRules(snapshot, {
 } = {}) {
   const delegated = [];
   if (snapshot === null || typeof snapshot !== 'object') return { delegated };
-  const shadowed = new Set(shadowedSeqs);
-  const after = new Set(Array.isArray(postSurfaceNodes) ? postSurfaceNodes : snapshot.nodes);
+  const { lostRules } = classifyLostRules(snapshot, {
+    shadowedSeqs,
+    postSurfaceNodes,
+    includeVanished: true,
+  });
   // 官方自愈口径：指令/目录（含 skill-catalog）不在插件侧重建。
-  // 宿主每个 pre-step 会重读盘并重发 baseline（dsh-agent-instructions/src/index.ts:330-356），
-  // 并按 digest 重发目录（dsh-tool-skill/src/index.ts:217-246）；历史修订版不重放。
-  for (const rule of [...snapshot.rules]) {
-    const isShadowed = shadowed.has(rule.seq) || !after.has(rule.seq);
-    if (!isShadowed) continue;
+  // 宿主每个 pre-step 会重读盘并重发 baseline（dsh-agent-instructions/src/index.ts），
+  // 并按最新可见目录 digest 决定是否重发 catalog（dsh-tool-skill/src/index.ts）；历史修订版不重放。
+  for (const rule of lostRules) {
     delegated.push({
       ruleSeq: rule.seq,
       kind: rule.kind ?? rule.source?.kind ?? null,
@@ -483,13 +512,10 @@ export function verifyProtection({
   }
 
   // rule-injection：旧的规则快照可以被更新的"同类规则"取代；只有"没有更新副本"才算丢失。
-  const shadowedRules = snapshot.rules.filter((rule) => shadowedSet.has(rule.seq));
-  const lostRules = shadowedRules.filter((rule) => {
-    const hasNewer = snapshot.rules.some((candidate) => candidate.seq > rule.seq &&
-      (candidate.kind ?? candidate.source?.kind) === (rule.kind ?? rule.source?.kind) &&
-      !shadowedSet.has(candidate.seq) &&
-      afterSet.has(candidate.seq));
-    return !hasNewer;
+  const { shadowedRules, lostRules } = classifyLostRules(snapshot, {
+    shadowedSeqs,
+    postSurfaceNodes: nodesAfter,
+    includeVanished: false,
   });
   if (lostRules.length > 0) {
     if (delegateRuleInjection) {

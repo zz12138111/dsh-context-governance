@@ -23,6 +23,7 @@ import {
   event,
   fakeSession,
   healthyMessages,
+  skillCatalog,
   systemPrompt,
   toolResult,
   userMessage,
@@ -638,4 +639,117 @@ test('回滚点摘要未覆盖且 materialize 未记录（undefined）：不授�
   assert.equal(check.status, 'fail');
   assert.equal(check.coveredByProtection, undefined);
   assert.deepEqual(report.failures.map((item) => item.name), ['rollback-point']);
+});
+
+test('r2 FR-010：旧规则只有在没有较新同kind可见副本时才委托（D2型/不同kind/多副本）', () => {
+  const rule = (seq, kind) => ({ seq, kind, source: { kind } });
+  const delegatedSeqs = (snapshot, shadowedSeqs, postSurfaceNodes) => collectDelegatedSelfHealRules(snapshot, {
+    shadowedSeqs,
+    postSurfaceNodes,
+  }).delegated.map((item) => item.ruleSeq);
+
+  // D2型：旧skill被shadow，较新skill仍在终态可见→旧skill不再登记待自愈；同kind多份旧副本也都被较新副本取代。
+  assert.deepEqual(delegatedSeqs(
+    {
+      nodes: [9, 10, 20],
+      rules: [rule(9, 'skill-catalog'), rule(10, 'skill-catalog'), rule(20, 'skill-catalog')],
+    },
+    [9, 10],
+    [20],
+  ), []);
+
+  // 不同kind不互相豁免：较新skill可见不能豁免被shadow的旧agent。
+  assert.deepEqual(delegatedSeqs(
+    { nodes: [10, 20], rules: [rule(10, 'agent-instructions'), rule(20, 'skill-catalog')] },
+    [10],
+    [20],
+  ), [10]);
+
+  // 旧+新同kind都被shadow：较新副本自身不保留，旧副本不得被它豁免；两者都进入lost，由runtime按kind去重。
+  assert.deepEqual(delegatedSeqs(
+    { nodes: [10, 20], rules: [rule(10, 'skill-catalog'), rule(20, 'skill-catalog')] },
+    [10, 20],
+    [],
+  ), [10, 20]);
+
+  // 较新副本自身不在终态可见：不能作为保留副本，旧+新均不获豁免。
+  assert.deepEqual(delegatedSeqs(
+    { nodes: [10, 20], rules: [rule(10, 'skill-catalog'), rule(20, 'skill-catalog')] },
+    [10],
+    [],
+  ), [10, 20]);
+
+  // 同seq不是“更新”：严格seq>rule.seq，同seq不能自我豁免（真实canonical seq唯一，此为边界守卫）。
+  assert.deepEqual(delegatedSeqs(
+    { nodes: [50], rules: [rule(50, 'agent-instructions'), rule(50, 'agent-instructions')] },
+    [50],
+    [],
+  ), [50, 50]);
+});
+
+test('r2 FR-010：collect保留“终态消失但未被summary shadow”的旧观察支，仍不豁免真丢失', () => {
+  const rule = (seq, kind) => ({ seq, kind, source: { kind } });
+  // 旧行为：规则既不在shadowedSeqs、又不在postSurfaceNodes，且无较新同kind副本→仍delegated。
+  assert.deepEqual(collectDelegatedSelfHealRules(
+    { nodes: [30], rules: [rule(30, 'agent-instructions')] },
+    { shadowedSeqs: [], postSurfaceNodes: [999] },
+  ).delegated.map((item) => item.ruleSeq), [30]);
+  // 未被shadow消失但已有较新同kind副本可见→旧副本被取代，不委托。
+  assert.deepEqual(collectDelegatedSelfHealRules(
+    { nodes: [30, 40], rules: [rule(30, 'skill-catalog'), rule(40, 'skill-catalog')] },
+    { shadowedSeqs: [], postSurfaceNodes: [40] },
+  ).delegated, []);
+});
+
+test('r2 verify输出口径保持：含较新可见skill时只把无更新的agent计入lost，seqs/fail/skip不变', () => {
+  const before = [...healthyMessages(), skillCatalog(14, 'old catalog'), skillCatalog(15, 'new catalog')];
+  const built = buildCompaction({
+    before,
+    summary: FIVE_SECTION_SUMMARY,
+    start: 1,
+    end: 14,
+    manual: true,
+    shadowedSeqs: [1, 14],
+  });
+  const snapshot = snapshotProtection(built.session);
+  const base = {
+    snapshot,
+    summaryEvent: built.summaryEvent,
+    checkpointSeq: built.checkpointSeq,
+    postSurfaceNodes: built.postSurface,
+    adapterKind: built.source,
+  };
+  const strict = verifyProtection(base);
+  const strictCheck = strict.checks.find((item) => item.name === 'rule-injection');
+  assert.equal(strictCheck.status, 'fail');
+  assert.deepEqual(strictCheck.seqs, [1], '旧skill(14)有较新可见15；只有无更新agent(1)是lost');
+  assert.deepEqual(strict.failures.map((item) => item.name), ['rule-injection']);
+
+  const delegated = verifyProtection({ ...base, delegateRuleInjection: true });
+  const delegatedCheck = delegated.checks.find((item) => item.name === 'rule-injection');
+  assert.equal(delegatedCheck.status, 'skip');
+  assert.equal(delegatedCheck.reason, 'host-self-heal');
+  assert.deepEqual(delegatedCheck.seqs, [1]);
+});
+
+test('r2 verify输出口径保持：旧+新同kind都被shadow且无更新保留副本→两者仍计入lost', () => {
+  const before = [...healthyMessages(), skillCatalog(14, 'old catalog'), skillCatalog(15, 'new catalog')];
+  const built = buildCompaction({
+    before,
+    summary: FIVE_SECTION_SUMMARY,
+    start: 14,
+    end: 15,
+    manual: true,
+    shadowedSeqs: [14, 15],
+  });
+  const report = verifyProtection({
+    snapshot: snapshotProtection(built.session),
+    summaryEvent: built.summaryEvent,
+    checkpointSeq: built.checkpointSeq,
+    postSurfaceNodes: built.postSurface,
+    adapterKind: built.source,
+  });
+  const check = report.checks.find((item) => item.name === 'rule-injection');
+  assert.equal(check.status, 'fail');
+  assert.deepEqual(check.seqs, [14, 15], '旧副本15不能豁免旧14；15自身也无更新保留副本');
 });

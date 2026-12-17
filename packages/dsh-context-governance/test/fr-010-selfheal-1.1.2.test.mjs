@@ -11,7 +11,7 @@ import test from 'node:test';
 
 import { CompressionGuard } from '../src/compress/runtime.js';
 import { MemoryStore } from '../src/memory/store.js';
-import { FIVE_SECTION_SUMMARY, buildCompaction, healthyMessages, skillCatalog } from './compress-helpers.mjs';
+import { FIVE_SECTION_SUMMARY, agentInstructions, buildCompaction, healthyMessages, skillCatalog } from './compress-helpers.mjs';
 import { tempDir } from './helpers.mjs';
 
 const eventOf = (built, type) => built.events.find((item) => item.type === type);
@@ -70,7 +70,7 @@ function makeBuilt(compactionId, offsets) {
   });
 }
 
-async function harness() {
+async function harness(built = makeBuilt('cmp-late', {})) {
   const base = await tempDir('cg-fr010-');
   const store = await MemoryStore.open({ rootDir: path.join(base, 'memory'), project: 'test-project' });
   const audits = [];
@@ -88,7 +88,6 @@ async function harness() {
     rootId: 'root-fr010', projectRoot: 'D:/work/fr010', logger: ctx.logger,
   });
   guard.start();
-  const built = makeBuilt('cmp-late', {});
   const session = liveSession(built);
   const handler = handlers[0].handler;
   const cleanup = async () => {
@@ -350,4 +349,167 @@ test('FR-010 T6/R3：迟到 ledger 重放与实时路径都保留 form/plugin/ch
   assert.equal(replay.agent.actual, realtime.agent.actual);
   assert.equal(replay.skill.form, realtime.skill.form);
   assert.equal(replay.skill.plugin, realtime.skill.plugin);
+});
+
+test('FR-010 R2-1：D2型旧agent+旧skill+较新可见skill共存，仅旧两者shadow→pending仅agent；宿主只重发agent→verified且skill无假missing/loss', async () => {
+  const before = [...healthyMessages(), skillCatalog(14, 'old catalog'), skillCatalog(15, 'new catalog')];
+  const built = buildCompaction({
+    compactionId: 'cmp-d2-shape',
+    before,
+    summary: FIVE_SECTION_SUMMARY,
+    start: 1,
+    end: 14,
+    manual: true,
+    shadowedSeqs: [1, 14],
+  });
+  const g = await harness(built);
+  try {
+    g.handler(g.session, eventOf(built, 'compaction/start'));
+    g.handler(g.session, eventOf(built, 'compaction/summary'));
+    g.handler(g.session, checkpointOf(built));
+    g.session.surface.nodes = [...built.postSurface];
+    assert.equal(built.postSurface.includes(15), true, '较新skill仍在宿主压缩后surface');
+    g.handler(g.session, eventOf(built, 'compaction/end'));
+    await settle(g.guard);
+
+    const pending = g.audits.filter((item) => item.event === 'self-heal-pending');
+    assert.deepEqual(pending.map((item) => item.details.kind), ['agent-instructions'], '旧skill被取代不应pending');
+
+    // 宿主下一完整turn只重发agent（最新agent被shadow）；较新skill仍可见，宿主按digest不重发catalog。
+    for (const event of turnEvents(g.session, 2, 300, { heals: ['agent-instructions'] })) g.handler(g.session, event);
+    await settle(g.guard);
+
+    const verified = g.audits.filter((item) => item.event === 'self-heal-verified');
+    assert.equal(verified.length, 1);
+    assert.equal(verified[0].details.kind, 'agent-instructions');
+    assert.equal(verified[0].details.disposition, 'accepted');
+    assert.equal(g.audits.some((item) => item.event === 'self-heal-missing'), false, '不得假报skill missing');
+    assert.equal(g.audits.some((item) => item.event === 'compaction-loss'
+      && item.details?.reason === 'host-self-heal-missing'), false, '不得假报skill loss');
+    assert.equal(g.session.appended.length, 0, '不因修复pending恢复任何gov自动回注');
+    assert.equal(g.guard.status.lastReport?.ok, true);
+  } finally {
+    await g.cleanup();
+  }
+});
+
+test('FR-010 R2-2：最新（唯一）skill副本也被shadow且宿主不重发→仍真实pending、missing、unacceptable loss', async () => {
+  const before = [...healthyMessages(), skillCatalog(14, 'only catalog')];
+  const built = buildCompaction({
+    compactionId: 'cmp-skill-lost',
+    before,
+    summary: FIVE_SECTION_SUMMARY,
+    start: 14,
+    end: 14,
+    manual: true,
+    shadowedSeqs: [14],
+  });
+  const g = await harness(built);
+  try {
+    g.handler(g.session, eventOf(built, 'compaction/start'));
+    g.handler(g.session, eventOf(built, 'compaction/summary'));
+    g.handler(g.session, checkpointOf(built));
+    g.session.surface.nodes = [...built.postSurface];
+    g.handler(g.session, eventOf(built, 'compaction/end'));
+    await settle(g.guard);
+
+    const pending = g.audits.filter((item) => item.event === 'self-heal-pending');
+    assert.deepEqual(pending.map((item) => item.details.kind), ['skill-catalog']);
+
+    for (const event of turnEvents(g.session, 2, 300, { heals: [] })) g.handler(g.session, event);
+    await settle(g.guard);
+
+    const missing = g.audits.filter((item) => item.event === 'self-heal-missing');
+    assert.equal(missing.length, 1);
+    assert.equal(missing[0].details.kind, 'skill-catalog');
+    assert.equal(missing[0].details.reason, 'host-self-heal-missing');
+    assert.equal(missing[0].details.disposition, 'unacceptable');
+    const loss = g.audits.filter((item) => item.event === 'compaction-loss'
+      && item.details?.reason === 'host-self-heal-missing');
+    assert.equal(loss.length, 1);
+    assert.equal(loss[0].details.disposition, 'unacceptable');
+    assert.equal(g.audits.some((item) => item.event === 'self-heal-verified'), false);
+    assert.equal(g.session.appended.length, 0);
+  } finally {
+    await g.cleanup();
+  }
+});
+
+test('FR-010 R2-3：最新skill被shadow后宿主真实重发form=catalog→verified accepted，不产missing/loss', async () => {
+  const before = [...healthyMessages(), skillCatalog(14, 'only catalog')];
+  const built = buildCompaction({
+    compactionId: 'cmp-skill-healed',
+    before,
+    summary: FIVE_SECTION_SUMMARY,
+    start: 14,
+    end: 14,
+    manual: true,
+    shadowedSeqs: [14],
+  });
+  const g = await harness(built);
+  try {
+    g.handler(g.session, eventOf(built, 'compaction/start'));
+    g.handler(g.session, eventOf(built, 'compaction/summary'));
+    g.handler(g.session, checkpointOf(built));
+    g.session.surface.nodes = [...built.postSurface];
+    g.handler(g.session, eventOf(built, 'compaction/end'));
+    await settle(g.guard);
+    assert.deepEqual(g.audits.filter((item) => item.event === 'self-heal-pending').map((item) => item.details.kind), ['skill-catalog']);
+
+    for (const event of turnEvents(g.session, 2, 300, { heals: ['skill-catalog'] })) g.handler(g.session, event);
+    await settle(g.guard);
+
+    const verified = g.audits.filter((item) => item.event === 'self-heal-verified');
+    assert.equal(verified.length, 1);
+    assert.equal(verified[0].details.kind, 'skill-catalog');
+    assert.equal(verified[0].details.form, 'catalog');
+    assert.equal(verified[0].details.disposition, 'accepted');
+    assert.equal(g.audits.some((item) => item.event === 'self-heal-missing'), false);
+    assert.equal(g.audits.some((item) => item.event === 'compaction-loss'
+      && item.details?.reason === 'host-self-heal-missing'), false);
+    assert.equal(g.session.appended.length, 0);
+  } finally {
+    await g.cleanup();
+  }
+});
+
+test('FR-010 R2-4：旧agent/旧skill均有较新同kind可见副本→无pending；走完无自愈完整turn也不得误发missing/loss', async () => {
+  const before = [
+    ...healthyMessages(),
+    skillCatalog(14, 'old catalog'),
+    skillCatalog(15, 'new catalog'),
+    agentInstructions(16, 'newer rules'),
+  ];
+  const built = buildCompaction({
+    compactionId: 'cmp-all-superseded',
+    before,
+    summary: FIVE_SECTION_SUMMARY,
+    start: 1,
+    end: 14,
+    manual: true,
+    shadowedSeqs: [1, 14],
+  });
+  const g = await harness(built);
+  try {
+    g.handler(g.session, eventOf(built, 'compaction/start'));
+    g.handler(g.session, eventOf(built, 'compaction/summary'));
+    g.handler(g.session, checkpointOf(built));
+    g.session.surface.nodes = [...built.postSurface];
+    assert.equal(built.postSurface.includes(15), true);
+    assert.equal(built.postSurface.includes(16), true);
+    g.handler(g.session, eventOf(built, 'compaction/end'));
+    await settle(g.guard);
+
+    assert.equal(g.audits.some((item) => item.event === 'self-heal-pending'), false, '所有被shadow旧规则均有较新可见同kind副本');
+    for (const event of turnEvents(g.session, 2, 300, { heals: [] })) g.handler(g.session, event);
+    await settle(g.guard);
+    assert.equal(g.audits.some((item) => item.event === 'self-heal-verified'), false);
+    assert.equal(g.audits.some((item) => item.event === 'self-heal-missing'), false);
+    assert.equal(g.audits.some((item) => item.event === 'compaction-loss'
+      && item.details?.reason === 'host-self-heal-missing'), false);
+    assert.equal(g.session.appended.length, 0);
+    assert.equal(g.guard.status.lastReport?.ok, true);
+  } finally {
+    await g.cleanup();
+  }
 });
