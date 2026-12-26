@@ -1,5 +1,17 @@
 # DSH 插件开发 · 当前状态
 
+## 2026-12-26 最新节点：R-01／SC-02 解释落地映射与 r01 合成补证（已独立只读复核、待新锚送审、未发布）
+
+- **上阶段已办（不是当前待办）**：**BUG-2026-12-26-01 已由测试正式关闭，仅限 P3 actual consumed 报告/回显修复**。正式只读 `W\tests\TEST-2026-12-26-33.md`（19,423 B / SHA-256 `aeb3ec9b8d56b8957b917d735987bec25ebd03739921b5bddb1e9061fef0a0bc`）与 `BUG-2026-12-26-01.md` 文末复验关闭记录确认：最终交付 `a048d8e…` 定向 18/18、独立 harness 126/126、有效旧全量 974/962/12（仅未改旧 G2）；**该关闭不签最终验收/放行/发布、不自动关闭其它项，旧 0b52 证据不复用为新候选全部通过**。下文旧“待测试复验 BUG”的段落是**上阶段历史**，不得作当前。
+- **现行需求解释**：只读 `W\analysis\REQ-20261225-01\R-01-SC-02自动压缩闭合验收边界-需求解释.md`（9,792 B / 68 行 / `0e2959aeef0db39f96ae277a8548e821b6e2c9932a6ff779397565b5b4324ae3`）已下发，是 R3 现行 FR-02／SC-02 的验收与工程映射解释，不改规范、不签 R-01 通过、不是新风险接受或 NO-GO 解除。它区分本次引擎事务闭合、插件摘要自身提交（FR-08／R-04）、另域安全证据（FR-19）；map 见新附记。
+- **当前候选与冻结锚**：分支 `feat/dsh-context-governance-003-summary-memory`。**上一冻结锚** HEAD **`a048d8efbf0e4e8cee3364c54c38925a8148b9d6`**、tree `c5f54a12390e87087b5de57f7ecbae8a761048d6`、parent `9b32ce9…`；原已核 `ee1957f…`→`0b52b0cc…`→`10c859b7…`→a048 链保留，a048 是上文 BUG-01 复验的最终交付，不是本次新证据已提交。当前**唯一未提交改动为实现者加入的 `P\test\r01-closure-boundary.test.mjs`（15,070 B / 376 行 / SHA-256 `1e8bdac05ca55f487c813d662d3ae43743eeb03659498ec0cb5a2f937cf9a664`，3 tests，未提交），以及本次开发文档/账本**；该测试本岗不改，源码/测试/版本/配置未动、未联网/安装/重启/提交/跑全量。
+- **新补证与映射（独立只读复核已回执）**：新 3 tests 为开发合成补负例：manual 正常无 error end 后持久化 flush 拒/缺成功回执→不读不写；early 完整 end 后 `compactNow` reject/持久化失败→无元数据、不读不写；early `startSeq/summarySeq/endSeq/compactionId/sourceCommandId` 逐项失配即使旧封装 `accepted:true` 亦不读写，正确元数据正对照。**开发自测新测 3/3，相关合跑 205/205 为原实现者读数；随后独立只读临时复核实跑该测连续 5 次各 3/3、exit 0，在 `P` 包目录同跑全部 summary*/early*/p3-early-window 21 文件（20 旧+新）231/231、exit 0，确认真实 `attachSummaryCapture`/`createSummaryStore`/`EarlyCompactor`/`wireEarlyCompaction`、正例恰 1 条/负例准确不读不写、无验证缺陷，可作 R-01/SC-02 最小合成补证；是复核/补证，不是审核正式复审、测试关单或验收。** 从工作区根同批失败 9 条是 `tests` 相对导入 `lib/client.js` 的环境差异，不是代码/新测 diff；**正式定向命令须 cwd=`P`**。`docs\REQ-20261225-01-R-01-SC-02-自动压缩闭合映射与证据-开发附记.md` 映射 manual 成功 `command/done` 配对或官方等价 `await compactNow` 非 null（正常 end 后 flush 拒→不记）；early `await compactNow` 合法非 null 四元且本轮调用/观测链匹配；auto stock 同 live 会话同 K start→只抽元数据 summary→有效已闭环 checkpoint 替换/surface→end 自身无 error→end 后异步精确 seq readEvents 取已有原块/hostTime 写自有 core，完整闭合前不读不写。未新增宿主字段/ack/schema/安全机制，未改原谓词/摘要核心/旧测试/G2。
+- **披露与下一步**：本轮仅证公开正常事务完整闭合映射／隔离合成真实形状+可控 flush·时序，**不等于真实桌面/已装插件/真机重启/断电/实际 FS 持久故障**；manual/early 真实宿主无真机注入。auto 未 await 宿主 durable/JSONL/sqlite 确认，**end 无 error+完整链不是 host durable ack**，插件独立摘要 fsync 不补足/不证明宿主落盘原子，恢复日志可能与摘要不一致。独立只读临时复核也仍只合成/可控桩，非真机、非宿主 JSONL/sqlite durable/断电一致性证明；真实 durable 等未授权、未证。未写“残余已获用户豁免／durable 已证／R01 全满足／NO-GO 解除／验收”；**新测与补证文档不属于已送审 a048，须待 Lead 授权唯一提交入库产生另锚（新锚待定，不虚构），再由测试独立送审验证、审核另审，R01 映射/证据尚待该流程，不写已闭环。** 同分支候选仍 `1.1.2`，未合 main/未发布/未装包/未改配置；回滚点仍原冻结基线 `60bc7152fc69646c81ce8ac80de5ede29522af13`，非新发布 tag。仅文书，不触正式 TEST/BUG/原正式自测记录（`d5f79e64…`）。
+
+---
+
+## 以下为上一阶段历史原文（BUG-01 P3 修复/复验 docs 期，已被上文当前节点替代；保留不删改）
+
 ## 2026-12-26 R3 返修节点：BUG-2026-12-26-01 P3 actual consumed 修复提交（待复验、未发布）
 
 - **测试退单与当前状态**：正式只读测试工件 `W\tests\TEST-2026-12-26-32.md` 对交测锚 `0b52b0cc…` 的隔离合成独立验证为主功能 E2E **85 PASS**、R3 安全资格 **99 PASS**；同时退 **BUG-2026-12-26-01（P3 低、非阻断）**：报告/审计回显把写入快照或“可用证据”误当本次实际消费，**非 fail-open，不改授权或实际 pass/fail**。测试未真机、未签验收或放行。**当前：P3 已最小修复提交 `10c859b…`，独立复核确认 actual consumed 口径的反例消失；待 Lead 审后 docs-only 附记锚提交 → 退测试独立复验（是否关单归测试岗）。不写已验收、已关单或已发布。**
