@@ -192,7 +192,7 @@ export function registerMemoryHeader(ctx, store, options = {}) {
   if (options.enabled !== true) return { registered: false, reason: 'disabled-by-config' };
   if (typeof ctx?.on !== 'function') return { registered: false, reason: 'ctx.on is unavailable' };
   const seen = new Set();
-  const enabledNow = (session) => (typeof options.isEnabled === 'function' ? options.isEnabled(session) !== false : true);
+  const enabledNow = async (session) => (typeof options.isEnabled === 'function' ? await options.isEnabled(session) !== false : true);
   const storeNow = async (session) => {
     if (typeof options.resolveStore === 'function') return await options.resolveStore(session);
     return store ?? null;
@@ -212,7 +212,7 @@ export function registerMemoryHeader(ctx, store, options = {}) {
         const session = payload?.agent?.session ?? null;
         const sessionId = typeof session?.id === 'string' ? session.id : null;
         // 1a：header 开关按会话判定（isEnabled 收 session）。
-        if (!enabledNow(session)) return decision;
+        if (!(await enabledNow(session))) return decision;
         if (sessionId === null || payload?.step !== 1 || seen.has(sessionId)) return decision;
         if (decision.kind === 'reject') return decision;
         if (isSubagentPayload(payload)) return decision; // 子会话默认不注入

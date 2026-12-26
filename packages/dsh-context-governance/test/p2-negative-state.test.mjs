@@ -40,6 +40,7 @@ function makeCtx(profile) {
     get(name) {
       if (name === 'profileContext') return profile;
       if (name === 'commands') return ctx.commands;
+      if (name === 'sessionProjections') return { getProjections: () => ({ values: { subagent: null }, meta: {} }) };
       return undefined;
     },
     effect: (factory) => cleanups.push(factory),

@@ -65,9 +65,10 @@ export class EarlyCompactor {
    * @param {string|null} [input.sourceCommandId] 第三参（来源命令 id）
    * @param {boolean} input.turnEnded turn 是否已结束（事实，不是猜测）
    * @param {boolean} input.agentIdle agent 是否 idle（事实）
+   * @param {(metadata: object) => void} [input.onResult] 成功返回后仅收身份/序号元数据（不含摘要正文）
    * @returns {Promise<{accepted:boolean, reason?:string, error?:Error}>}
    */
-  async attempt({ agent = null, signal = null, sourceCommandId = null, turnEnded = false, agentIdle = false } = {}) {
+  async attempt({ agent = null, signal = null, sourceCommandId = null, turnEnded = false, agentIdle = false, onResult = null } = {}) {
     if (!this.#armed) return { accepted: false, reason: EARLY_SKIP_REASONS.DISABLED };
     if (turnEnded !== true || agentIdle !== true) return { accepted: false, reason: EARLY_SKIP_REASONS.NOT_IDLE };
     const engine = this.#getEngine();
@@ -77,7 +78,25 @@ export class EarlyCompactor {
     try {
       // G2：宿主 compactNow(agent, signal, sourceCommandId) → runMaintenance(...) 返回 Promise；
       // 必须 await，否则异步 rejected 逃出 catch（假 accepted + unhandled rejection）。
-      await engine.compactNow(agent, signal, sourceCommandId);
+      const completed = await engine.compactNow(agent, signal, sourceCommandId);
+      if (typeof onResult === 'function' && completed !== null && typeof completed === 'object') {
+        try {
+          // 摘要捕获只收身份/序号元数据；绝不读取 completed.summary，也不保存 completed。
+          const { compactionId, startSeq, summarySeq, endSeq } = completed;
+          const validSeq = (value) => Number.isSafeInteger(value) && value >= 0;
+          if (typeof compactionId === 'string' && compactionId !== ''
+            && validSeq(startSeq) && validSeq(summarySeq) && validSeq(endSeq)) {
+            const metadata = { compactionId, startSeq, summarySeq, endSeq };
+            if (Object.prototype.hasOwnProperty.call(completed, 'sourceCommandId')
+              && typeof completed.sourceCommandId === 'string' && completed.sourceCommandId !== '') {
+              metadata.sourceCommandId = completed.sourceCommandId;
+            }
+            onResult(metadata);
+          }
+        } catch {
+          /* 元数据观察失败不得影响已完成的提前压结果 */
+        }
+      }
       return { accepted: true };
     } catch (error) {
       if (isBusyCompactionError(error)) return { accepted: false, reason: EARLY_SKIP_REASONS.BUSY };

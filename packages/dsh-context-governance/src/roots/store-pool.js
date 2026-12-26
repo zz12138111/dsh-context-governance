@@ -31,6 +31,7 @@ export class RootStorePool {
   #ttlMs;
   #sweepMs;
   #warnThreshold;
+  #proposedTtlDays;
   #entries = new Map();
   #opening = new Map();
   #warnedLimit = false;
@@ -46,6 +47,7 @@ export class RootStorePool {
     ttlMs = DEFAULT_STORE_TTL_MS,
     sweepMs = DEFAULT_SWEEP_MS,
     warnThreshold = DEFAULT_POOL_WARN,
+    proposedTtlDays = undefined,
   } = {}) {
     this.#registry = registry;
     this.#rootAudit = rootAudit;
@@ -55,6 +57,9 @@ export class RootStorePool {
     this.#ttlMs = Math.max(Number(ttlMs) || DEFAULT_STORE_TTL_MS, 1000);
     this.#sweepMs = Math.max(Number(sweepMs) || DEFAULT_SWEEP_MS, 1000);
     this.#warnThreshold = Math.max(Number(warnThreshold) || DEFAULT_POOL_WARN, 1);
+    // 同 primary store 的 memory.proposedTtlDays；未传时保持 MemoryStore 默认（7），
+    // 让按根懒打开的 store 与主根/安全证据共享同一实际安全生命周期。
+    this.#proposedTtlDays = proposedTtlDays;
     this.#timer = setInterval(() => { void this.closeIdle(); }, this.#sweepMs);
     this.#timer.unref?.();
   }
@@ -123,7 +128,11 @@ export class RootStorePool {
     }
     let store;
     try {
-      store = await MemoryStore.open({ rootDir: memory.memoryRoot, project: entry.project });
+      store = await MemoryStore.open({
+        rootDir: memory.memoryRoot,
+        project: entry.project,
+        ...(this.#proposedTtlDays === undefined ? {} : { proposedTtlDays: this.#proposedTtlDays }),
+      });
     } catch (error) {
       this.#audit('memory-store-open-failed', {
         root: entry.root,

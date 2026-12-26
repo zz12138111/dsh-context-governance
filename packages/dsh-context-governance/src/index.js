@@ -14,7 +14,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
 import { registerStatusCommand } from './commands/cg-status.js';
-import { applyUiSaveRootAudit, identityDiagnostic, inferAttachRoot, loadStateV2, resolvePersistenceIdentity, samePath, sessionCwd } from './root-state.js';
+import { applyUiSaveRootAudit, identityDiagnostic, inferAttachRoot, loadStateV2, resolvePersistenceIdentity, samePath, safeProfileName, sessionCwd } from './root-state.js';
 import { MEMORY_ROOT_REL, memoryRootFor, resolveDiagnosticsPath, userLevelDir } from './roots/paths.js';
 import { RootRegistry } from './roots/registry.js';
 import { RootStorePool } from './roots/store-pool.js';
@@ -33,9 +33,14 @@ import { DEFAULT_MEMORY_DIR, MemoryStore, MemoryStoreError } from './memory/stor
 import { headerInjectedFields, registerMemoryHeader } from './memory/header.js';
 import { openSessionMemory } from './memory/session-store.js';
 import { SCOPE_SKIP, resolveScope } from './scope.js';
+import { classifyOfficialSubagent, classifySubagentSync } from './subagent-identity.js';
 import { MEM_QUERY_NAME, MEM_WRITE_NAME, registerMemoryTools } from './tools/mem-tools.js';
 import { createSnapshotHandler, createSnapshotPolicyResolver, mergeSettingsAt, policySnapshot, readVolatileAt, resolvePluginAt } from './settings-policy.js';
 import { mountSessionPolicyRoute, mountPluginPolicyRoute } from './session-policy-route.js';
+import { createSummaryStore } from './summary/index.js';
+import { attachSummaryCapture } from './summary-capture.js';
+import { createSummaryRetentionService } from './summary-retention-service.js';
+import { mountSummaryRetentionRoute } from './summary-retention-route.js';
 import { rebuildPolicyStates } from './policy-rebuild.js';
 import { createPluginPolicyStore, pluginPolicyFile } from './plugin-policy.js';
 import { createRootRoutedMemoryAudit } from './memory-audit.js';
@@ -792,6 +797,7 @@ export async function apply(ctx, rawConfig = {}) {
       profile: identity.name,
       home: identity.home ?? identity.dir,
       logger: ctx.logger,
+      isOfficialSubagent: (session) => classifySubagentSync(session, ctx) === 'subagent',
       // P3：所有 active 根各自纳管；P1/P2 单根契约仍由默认 false 保留给旧测试。
       manageAllRoots: true,
     })
@@ -938,6 +944,8 @@ let policyForEntryRef = null;
 // C11③：UI（chip / 气泡）的会话级保存写入口——复用 `/cg set compact.at=<at>` 同一条命令链。
 // 取值为 { setAt: async ({sessionId, at}) => {ok, error?, detail?} }，命令面未挂载时为 null。
 let sessionWriteRef = null;
+// REQ-20261225-01：本进程唯一的摘要 core store；摘要写入/查询工具与保留设置 service 共用这一实例/根。
+let summaryStoreRef = null;
 // C38：memory-pointer-miss 去重（sessionId|id|reason）——**唯一一份**，mem_*/header/`/cg memory show` 共用。
 // P3（rc.11）：审计落点按会话根路由（G 不落 D）；根已删 → 不建目录、不写（P4：不得伪造根）。
 const rootAuditCache = new Map();
@@ -1062,6 +1070,38 @@ let policyState = buildPolicyState(mergePluginPolicy(config), {
       maxBytes: config.audit.maxBytes,
       allowedBase: store.rootDir,
     });
+    // REQ-20261225-01：摘要域独立根 `<userData>/summary`；retention 设置与摘要数据共用这一个 core store。
+    // 无用户级基座 → service=null：summary 键与设置页路由显式不可用（不写相对路径、不回落 A1/A2/plugin）。
+    let summaryRetentionService = null;
+    // 每次 startRuntime 本地持有，不跨 apply/根共享；dispose 只退订本次挂载的 capture。
+    let summaryCapture = null;
+    summaryStoreRef = null;
+    if (userData !== null) {
+      try {
+        summaryStoreRef = createSummaryStore({ rootDir: path.join(userData, 'summary') });
+        summaryRetentionService = createSummaryRetentionService({
+          store: summaryStoreRef,
+          auditFor: (sessionId) => auditForSessionRoot({ id: sessionId, header: { id: sessionId } }),
+        });
+      } catch (error) {
+        ctx.logger?.warn?.(`[context-governance] summary retention service unavailable: ${String(error?.message ?? error)}`);
+      }
+    }
+    // 唯一 capture 与 summary core/retention/tool resolver 共用同一个 store 实例。仅在用户级
+    // 基座存在且 core 已建时挂载；空基座不建相对路径 store/capture。scopeGate 只给归域结果，
+    // capture 自己再排除官方 origin:subagent 与自有 descriptor（不改它的冻结规则）。
+    if (summaryStoreRef !== null) {
+      try {
+        summaryCapture = attachSummaryCapture(ctx, {
+          summaryStore: summaryStoreRef,
+          auditFor: auditForSessionRoot,
+          scopeGate: scopeOf,
+          logger: ctx.logger,
+        });
+      } catch (error) {
+        ctx.logger?.warn?.(`[context-governance] summary capture unavailable: ${String(error?.message ?? error)}`);
+      }
+    }
     // C39 P3：用户级基座不可得时，根审计是唯一可落点 → 在这里写一次（进程内只写一次）。
     if (userStoreUnavailable === true) {
       try {
@@ -1077,6 +1117,7 @@ let policyState = buildPolicyState(mergePluginPolicy(config), {
         rootAudit,
         logger: ctx.logger,
         maxBytes: config.audit.maxBytes,
+        proposedTtlDays: config.memory?.proposedTtlDays,
       });
     if (pool !== null) pool.seed(attachEntry, store, primaryAudit);
     const resolveStore = async (exec) => {
@@ -1135,6 +1176,9 @@ let policyState = buildPolicyState(mergePluginPolicy(config), {
     };
     const registration = registerMemoryTools(ctx, null, {
   resolveStore,
+  isSubagent: async (exec) => (await classifyOfficialSubagent(exec?.agent?.session ?? null, ctx)) !== 'clear',
+  resolveSummaryStore: () => summaryStoreRef,
+  summaryAudit: { append: (event, details) => auditMemoryEvent(event, details) },
   legacyReadOnly: sessionPointersMode,
   audit: rootAudit,
   // C38：会话指针库优先（有 session id 即用；空库也优先，不回落到 legacy）。
@@ -1460,6 +1504,16 @@ let policyState = buildPolicyState(mergePluginPolicy(config), {
       },
       onError: (error) => ctx.logger?.warn?.(`[context-governance] plugin-policy write failed: ${String(error?.message ?? error)}`),
     });
+    // REQ-20261225-01：摘要保留设置路由（与 /cg set summary.* 共用同一个 service/core；无全局回落）。
+    mountSummaryRetentionRoute(ctx, {
+      csrfToken,
+      ...(summaryRetentionService === null ? {} : {
+        getRetention: (sessionId) => summaryRetentionService.get(sessionId),
+        setRetention: (sessionId, values, options) => summaryRetentionService.set(sessionId, values, options),
+        resetRetention: (sessionId, options) => summaryRetentionService.reset(sessionId, options),
+      }),
+      onError: (error) => ctx.logger?.warn?.(`[context-governance] summary-retention failed: ${String(error?.message ?? error)}`),
+    });
     // 1.1.0 D2：声明本实例自带设置页（非自动表单），供宿主 settings 服务登记策略。
     if (typeof ctx.inject === 'function') {
       ctx.inject(['settings'], (sctx) => {
@@ -1492,6 +1546,13 @@ let policyState = buildPolicyState(mergePluginPolicy(config), {
     const createGuardForRoot = async (entry, resources) => {
       const rootPolicy = policyForEntry(entry);
       const rootProject = entry.project ?? (samePath(entry.root, config.projectRoot) ? config.project : path.basename(entry.root));
+      // R-03：独立安全域，按持久身份+根隔离；不放进 memoryRoot 的 topics/summary/旧保护条。
+      // 身份不可用时显式 null（runtime 不走直构 fallback，宁可不授 coverage）。
+      const protectionEvidenceRoot = identity?.ok === true && typeof identity.stateFile === 'string'
+        && identity.stateFile !== '' && typeof entry.rootId === 'string' && entry.rootId !== ''
+        ? path.join(path.dirname(path.resolve(identity.stateFile)), 'protection-evidence',
+          `${safeProfileName(identity.name)}-${safeProfileName(entry.rootId)}`)
+        : null;
       const rootGuard = new CompressionGuard({
         ctx,
         hostVersion,
@@ -1499,6 +1560,7 @@ let policyState = buildPolicyState(mergePluginPolicy(config), {
         logger: ctx.logger,
         diagnosticsLogFile: config.diagnostics.logFile,
         store: resources.store,
+        protectionEvidenceRoot,
         audit: resources.audit,
         rootAudit,
         rootId: entry.rootId,
@@ -1508,6 +1570,7 @@ let policyState = buildPolicyState(mergePluginPolicy(config), {
         onlyProject: config.onlyProject,
         // 1.0 #1：观测/保护与早压触发共用同一归域判定（1.1.2 起无自动回注）。
         resolveScope: scopeOf,
+        classifySubagent: (session) => classifyOfficialSubagent(session, ctx),
         captureTitle: config.captureTitle,
         project: rootProject,
         // C36 裁定 3：guard 在每个压缩 cycle 首次解析时写 policy-resolved（source/at）。
@@ -1576,6 +1639,7 @@ let policyState = buildPolicyState(mergePluginPolicy(config), {
       const early = wireEarlyCompaction({
         ctx,
         subscribe: false,
+        onEarlyResult: (session, metadata) => summaryCapture?.recordEarlyResult(session, metadata),
         getGuard: () => rootGuard,
         // S1.3（1.0.1）：待回填登记落盘到持久化身份目录（与 root-state 同目录，不新造路径规则）；按根分文件。
         reconcileFile: identity.ok === true ? reconcileStoreFile(identity, entry.rootId) : null,
@@ -1699,9 +1763,10 @@ let policyState = buildPolicyState(mergePluginPolicy(config), {
     // M3 T2（0.3.1）：新会话 header（默认开）。P3 按会话所属根取 store/audit。
     const header = registerMemoryHeader(ctx, null, {
       enabled: config.memoryHeader.enabled,
-      isEnabled: (session) => {
+      isEnabled: async (session) => {
         const scope = scopeOf(session);
-        if (!config.memoryHeader.enabled || scope.isSubagent || !scope.governed) return false;
+        if (!config.memoryHeader.enabled || !scope.governed) return false;
+        if ((await classifyOfficialSubagent(session, ctx)) !== 'clear') return false;
         try {
           return policyForSession(session).resolve(session?.id ?? null).values['header.enabled'] !== false;
         } catch {
@@ -1787,6 +1852,7 @@ let policyState = buildPolicyState(mergePluginPolicy(config), {
     }
     const commandOptions = {
       store,
+      summaryRetention: summaryRetentionService,
       getGuard: (session) => (guardPool === null ? guard : guardPool.guardForSession(session)),
       audit: primaryAudit,
       // P3-c（rc.12）：命令面写审计（`policy-set` 等）**也必须按会话根路由**——
@@ -1919,6 +1985,10 @@ let policyState = buildPolicyState(mergePluginPolicy(config), {
     if (typeof ctx.effect === 'function') {
       ctx.effect(() => async () => {
         sessionWriteRef = null;
+        const capture = summaryCapture;
+        summaryCapture = null;
+        summaryStoreRef = null;
+        try { capture?.dispose?.(); } catch { /* 摘要捕获退订失败不得阻断旧清理 */ }
         commandRef.current.dispose?.();
         if (guardPool !== null) {
           await guardPool.closeAll('dispose');
@@ -2125,5 +2195,3 @@ export {
   MemoryStore,
   MemoryStoreError,
 };
-
-

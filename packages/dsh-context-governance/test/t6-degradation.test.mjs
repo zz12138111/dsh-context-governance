@@ -161,9 +161,8 @@ test('T6-audit-failure：审计追加失败只告警，压缩周期照常完成'
     const built = buildCompaction({ before: healthyMessages(), summary: '', start: 2, end: 11 });
     const session = liveSession(built);
     assert.doesNotThrow(() => runCycle(ctx, session, built));
-    await flush();
-    await guard.flush().catch(() => {});
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    const reportReady = await guard.waitForReport({ sessionId: session.id, timeoutMs: 10_000 });
+    assert.equal(reportReady.ok, true, 'report must become ready despite audit write failure');
     const status = guard.status;
     assert.ok(status.lastReport !== null, 'cycle must still finish');
     assert.ok(status.stats.auditWriteFailures > 0, 'audit failure must be counted');
@@ -188,7 +187,8 @@ test('T6-readonly-root：记忆根不可写 → 只读降级，周期完成且�
     const built = buildCompaction({ before: healthyMessages(), summary: '', start: 2, end: 11 });
     const session = liveSession(built);
     assert.doesNotThrow(() => runCycle(ctx, session, built));
-    await flush();
+    const reportReady = await guard.waitForReport({ sessionId: session.id, timeoutMs: 10_000 });
+    assert.equal(reportReady.ok, true, 'read-only cycle report must become ready');
     const status = guard.status;
     assert.ok(status.lastReport !== null);
     assert.equal(status.stats.protectionWrites, 0);
@@ -237,7 +237,8 @@ test('T6-external-change：外部改动转只读，周期完成；reload 后恢�
     const built = buildCompaction({ before: healthyMessages(), summary: '', start: 2, end: 11 });
     const session = liveSession(built);
     assert.doesNotThrow(() => runCycle(ctx, session, built));
-    await flush();
+    const reportReady = await guard.waitForReport({ sessionId: session.id, timeoutMs: 10_000 });
+    assert.equal(reportReady.ok, true, 'first cycle report must become ready');
     assert.ok(guard.status.lastReport !== null, 'cycle must finish while read-only');
     assert.equal(guard.status.stats.protectionWrites, 0);
 
@@ -246,7 +247,11 @@ test('T6-external-change：外部改动转只读，周期完成；reload 后恢�
       'start probe should clear read-only and recover the store');
     const built2 = buildCompaction({ compactionId: 'cmp-2', startSeq: 200, summarySeq: 201, checkpointSeq: 202, endSeq: 203, before: healthyMessages(), summary: '', start: 2, end: 11 });
     runCycle(ctx, liveSession(built2), built2);
-    await flush();
+    const recovered = await guard.waitForReport({
+      sessionId: session.id, previousCompactionId: 'cmp-1', timeoutMs: 10_000,
+    });
+    assert.equal(recovered.ok, true, 'recovered cycle report must become ready');
+    assert.equal(recovered.report?.compactionId, 'cmp-2');
     assert.ok(guard.status.stats.protectionWrites >= 1, 'writes resume after recovery');
     guard.stop();
   });

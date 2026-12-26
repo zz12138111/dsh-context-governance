@@ -11,6 +11,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { CompressionGuard } from '../src/compress/runtime.js';
+import { ProtectionEvidenceStore } from '../src/compress/protection-evidence.js';
 import { MemoryStore } from '../src/memory/store.js';
 import { openSessionMemory } from '../src/memory/session-store.js';
 import { MEM_QUERY_NAME, MEM_WRITE_NAME, createMemoryTools, registerMemoryTools } from '../src/tools/mem-tools.js';
@@ -154,8 +155,22 @@ test('FR-001/002/004/011：完整周期零自动回注（append 调用 0/消息 
       const auditPath = path.join(store.rootDir, 'audit.jsonl');
       guard.stop();
       const audit = (await fs.readFile(auditPath, 'utf8')).split('\n').filter(Boolean).map((line) => JSON.parse(line));
-      assert.ok(audit.some((entry) => entry.event === 'protection-write'), '保护写入仍发生');
-      assert.ok(audit.some((entry) => entry.event === 'protection-materialized'), '保护物化仍发生');
+      // R-03 版本化：保护仍在本周期写盘，但落到独立安全域；旧 protection-materialized
+      // （把普通保护条从 journal 物化进 MemoryStore）已废止，不再作为可观察阶段。
+      const write = audit.find((entry) => entry.event === 'protection-write');
+      assert.ok(write, '本周期安全证据写入仍发生');
+      assert.equal(write.source, 'protection-evidence');
+      assert.equal(write.phase, 'pre-summary');
+      assert.equal(write.compactionId, 'cmp-zero');
+      assert.deepEqual(write.kinds, ['latest-user', 'batch', 'rollback']);
+      assert.ok(write.ids.length >= 3 && write.ids.every((id) => /^psev_[0-9a-f]{32}$/.test(id)));
+      const evidence = new ProtectionEvidenceStore({ rootDir: path.join(store.rootDir, 'protection-evidence') });
+      const committed = await evidence.coverageFor({ sessionId: 'session-zero-reinject', compactionId: 'cmp-zero' });
+      assert.equal(committed.ok, true, '本周期凭证可按完整 session/cycle 读回后校验');
+      assert.deepEqual(committed.coverage.materializedIds, write.ids);
+      assert.equal(committed.coverage.entries.length, 3);
+      assert.equal(committed.coverage.entries.every((entry) => entry.deduped === false), true);
+      assert.equal(audit.some((entry) => entry.event === 'protection-materialized'), false, '旧普通库物化不得再发生');
       assert.equal(audit.some((entry) => /^reinjection/.test(entry.event)), false, '无任何 reinjection* 审计/事件');
       assert.equal(audit.some((entry) => /^surface-rebuild/.test(entry.event)), false, '无旧 surface-rebuild 事件');
       const cost = audit.find((entry) => entry.event === 'compaction-cost');
@@ -165,8 +180,9 @@ test('FR-001/002/004/011：完整周期零自动回注（append 调用 0/消息 
       assert.equal(cost.governanceCostSource, 'unknown');
       assert.equal(cost.estimateMethod, 'none');
 
-      // G1：生产默认指针库优先 + 根库只读按 ID 合并。带非空 session id 的真实注册工具应能查到根 active/proposed 与受保护 MEM。
-      assert.equal(pointerStore.count(), 0, '本周期保护条不写会话指针库（仍只写根 MemoryStore）');
+      // G1：生产默认指针库优先 + 根库只读按 ID 合并。带非空 session id 的真实注册工具
+      // 仍能查到根 active/proposed 种子；它们不是保护凭证，安全证据也不能走 mem_query。
+      assert.equal(pointerStore.count(), 0, '本周期不向会话指针库写保护条（新旧保护都不写指针库）');
       const listing = await query.execute({}, exec);
       assert.equal(listing.count, 0, '无 ids 的 listing 仍只读会话指针库（C38 指针优先语义保留）');
       const activeAfter = await query.execute({ ids: [activeSeed.id] }, exec);
@@ -177,17 +193,14 @@ test('FR-001/002/004/011：完整周期零自动回注（append 调用 0/消息 
       assert.equal(proposedAfter.count, 1);
       assert.equal(proposedAfter.entries[0].status, 'proposed');
       assert.equal(proposedAfter.entries[0].detail, 'proposed seed detail');
-      const written = audit.find((entry) => entry.event === 'protection-write');
-      assert.ok(written.ids.length >= 3, '本周期保护条目仍写入记忆');
-      for (const id of written.ids) assert.notEqual(store.get(id), null, `保护条目 ${id} 应仍在记忆库`);
-      const queried = await query.execute({ ids: written.ids.slice(0, 20) }, exec);
-      assert.equal(queried.count, written.ids.slice(0, 20).length, '生产默认 mem_query 按 ID 能查到根库本周期保护条目');
-      for (const entry of queried.entries) {
-        const stored = store.get(entry.id);
-        assert.equal(entry.title, stored.title);
-        assert.equal(entry.status, stored.status);
-        assert.equal(entry.detail, stored.detail);
+      assert.equal(store.allEntries().length, 2, '普通根库只有预置 active/proposed，两条保护存量不增不减');
+      assert.deepEqual(store.allEntries().map((entry) => entry.id).sort(), [activeSeed.id, proposedSeed.id].sort());
+      for (const id of write.ids) {
+        assert.equal(store.get(id), null, `安全证据 ${id} 不是普通记忆条`);
       }
+      const queried = await query.execute({ ids: write.ids.slice(0, 20) }, exec);
+      assert.equal(queried.count, 0, '生产默认 mem_query 不把专用安全证据伪装成可读普通 MEM（显式 none）');
+      assert.equal(store.protectionPending, 0, '新流程不落旧保护 journal');
     } finally {
       guard.stop();
     }

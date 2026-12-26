@@ -221,3 +221,62 @@ test('P3 registry：manageAllRoots=true 时第二根纳管；默认仍保持 P1 
   assert.equal(other.entry.root, rootB);
   await fs.promises.rm(base, { recursive: true, force: true });
 });
+
+test('P3 pool：早压等待报告不占事件队列；同根早压仍串行，释放后下周期继续', async (t) => {
+  const active = entry('root-a', 'D:/work/a');
+  const guards = [];
+  const releases = [];
+  let gateOpen = false;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let startedResolve;
+  const firstStarted = new Promise((resolve) => { startedResolve = resolve; });
+  const { ctx, pool } = makePool({
+    resolve: () => ({ status: 'managed', entry: active, isSubagent: false, cwd: active.root }),
+    guards,
+    storePool: fakeStorePool(releases),
+    createGuard: async (rootEntry, resources) => {
+      const guard = { events: [], status: { stats: { pending: 1 } }, handleEvent(session, event) { this.events.push(event); } };
+      const early = {
+        calls: 0,
+        async check() {
+          this.calls += 1;
+          if (this.calls === 1) {
+            startedResolve();
+            if (!gateOpen) await gate;
+          }
+        },
+      };
+      guards.push({ entry: rootEntry, guard, early, audit: resources.audit });
+      return { guard, early, policy: { root: rootEntry.root } };
+    },
+  });
+  t.after(async () => {
+    gateOpen = true;
+    release();
+    await pool.closeAll('test');
+  });
+  pool.start();
+  const handler = ctx.handlers[0].handler;
+  const session = { id: 'same-root-session', cwd: active.root };
+  handler(session, { type: 'compaction/start', seq: 1 });
+  await flush();
+  assert.equal(guards.length, 1);
+  handler(session, { type: 'turn/end', seq: 2 });
+  await firstStarted;
+  assert.equal(guards[0].early.calls, 1);
+  assert.equal(guards[0].guard.events.length, 2, '早压 check 前的 turn/end 已交给 guard');
+  handler(session, { type: 'compaction/summary', seq: 3 });
+  await flush();
+  assert.equal(guards[0].guard.events.length, 3,
+    '早压 check 等报告时，守卫仍应收到了本周期 compaction/summary');
+  assert.equal(guards[0].guard.events[2].type, 'compaction/summary');
+  handler(session, { type: 'turn/end', seq: 4 });
+  await flush();
+  assert.equal(guards[0].early.calls, 1, '同根早压检查仍串行，不能叠着调用 compactNow');
+  gateOpen = true;
+  release();
+  await flush();
+  assert.equal(guards[0].early.calls, 2, '前一早压结束后，下个 turn/end 仍可进入早压');
+  assert.equal(guards[0].guard.events.length, 4, '下个 turn/end 只交给 guard 一次，早压任务不重放事件');
+});

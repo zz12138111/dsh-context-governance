@@ -618,7 +618,6 @@ export function verifyProtection({
       'latest-user-message': 'latest-user',
       'batch-list': 'batch',
       'rollback-point': 'rollback',
-      'rule-injection': 'rules',
     };
     const materializedIds = new Set(
       Array.isArray(protectionCoverage.materializedIds) ? protectionCoverage.materializedIds : [],
@@ -633,7 +632,9 @@ export function verifyProtection({
       if (match === undefined) continue;
       item.status = 'pass';
       item.coveredByProtection = match.id;
-      item.detail = `${item.detail}；已由保护条目 ${match.id} 覆盖（materialized，可由 mem_* 按 ID 查询）`;
+      item.detail = match.source === 'protection-evidence'
+        ? `${item.detail}；已由本周期专用保护证据 ${match.id} 覆盖（不进入记忆或注入面）`
+        : `${item.detail}；已由保护条目 ${match.id} 覆盖（materialized，可由 mem_* 按 ID 查询）`;
     }
   }
 

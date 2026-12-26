@@ -15,6 +15,7 @@ import { PLUGIN_VERSION } from '../src/diagnostics.js';
 import { AUDIT_FIELD_WHITELIST } from '../src/audit.js';
 import { apply, resolveConfig } from '../src/index.js';
 import { CompressionGuard } from '../src/compress/runtime.js';
+import { ProtectionEvidenceStore } from '../src/compress/protection-evidence.js';
 import { MemoryStore } from '../src/memory/store.js';
 import { buildMemoryHeader, registerMemoryHeader } from '../src/memory/header.js';
 import {
@@ -152,7 +153,7 @@ function pointerIds(text) {
     .filter(Boolean);
 }
 
-test('S1 压缩后写记忆但零自动回注：最新用户消息进记忆可按 ID 查，session 无新增消息', async () => {
+test('S1 压缩后零自动回注：最新用户交由本周期安全证据覆盖（不写普通记忆），session 无新增消息', async () => {
   await withStore(async (store) => {
     const ctx = makeCtx();
     const guard = new CompressionGuard({ resolveScope: () => ({ mode: 'single-root', root: 'test-root', cwd: '', governed: true, skipReason: null, unattributed: false }), ctx, hostVersion: '0.2.1-rc.3', store, logger: ctx.logger });
@@ -165,16 +166,30 @@ test('S1 压缩后写记忆但零自动回注：最新用户消息进记忆可�
     await guard.flush();
     await flush();
 
-    const latest = queryAll(store, { text: '继续', limit: 10 }).find((entry) => entry.title.includes('最新一条用户消息'));
-    assert.ok(latest, 'S1 失败：最新用户消息没有进记忆');
-    assert.equal(queryAll(store, { ids: [latest.id] }).length, 1, 'S1：可按 ID 主动查回');
+    // R-03：旧“自动把最新用户消息（含标题/原文）写普通 MEM 并按 ID 查回”废止。
+    // 等价安全不变量：本周期安全证据仅 kind/ID 覆盖，普通/会话库均无该自动写入。
+    const report = guard.status.lastReport;
+    const latest = report.checks.find((item) => item.name === 'latest-user-message');
+    assert.equal(latest.status, 'pass', '最新用户消息仍在 post surface 上，原谓词 pass');
+    assert.equal(latest.coveredByProtection, undefined, '未被 shadow 不需借覆盖；只在原 fail 才补覆盖');
+    assert.equal(latest.detail.includes('继续'), false, '原 detail 只带 seq/谓词事实，不是正文/标题副本');
+    const evidence = new ProtectionEvidenceStore({ rootDir: path.join(store.rootDir, 'protection-evidence') });
+    const committed = await evidence.coverageFor({ sessionId: session.id, compactionId: built.compactionId });
+    assert.equal(committed.ok, true);
+    const latestEntry = committed.coverage.entries.find((entry) => entry.kind === 'latest-user');
+    assert.ok(latestEntry, '最新用户仍在本周期安全证据清单中');
+    assert.equal(committed.coverage.entries.some((entry) => entry.kind === 'latest-user'
+      && entry.id === latest.coveredByProtection), latest.coveredByProtection !== undefined);
+    assert.equal(queryAll(store).length, 0, '普通记忆库无新增最新用户保护条');
+    assert.equal(store.get(latestEntry.id), null, '安全证据 ID 不是可 mem_* 查询的普通条');
+    assert.equal(queryAll(store, { ids: [latestEntry.id] }).length, 0);
     assert.equal(injectedOf(session).length, 0, 'S1：1.1.2 不得自动回注任何消息');
     assert.equal(session.appended.length, 0);
     guard.stop();
   });
 });
 
-test('S2 批次进度写入记忆可按 ID 找回；1.1.2 不自动回注', async () => {
+test('S2 批次进度由本周期安全证据覆盖，不写普通记忆；1.1.2 不自动回注', async () => {
   await withStore(async (store) => {
     const ctx = makeCtx();
     const guard = new CompressionGuard({ resolveScope: () => ({ mode: 'single-root', root: 'test-root', cwd: '', governed: true, skipReason: null, unattributed: false }), ctx, hostVersion: '0.2.1-rc.3', store, logger: ctx.logger });
@@ -185,10 +200,16 @@ test('S2 批次进度写入记忆可按 ID 找回；1.1.2 不自动回注', asyn
     await flush();
     await guard.flush();
     await flush();
-    const batch = queryAll(store, { text: '511/958', limit: 10 });
-    assert.ok(batch.length >= 1, 'S2 失败：批次条目没进记忆');
-    const found = queryAll(store, { ids: [batch[0].id] })[0];
-    assert.match(found.title, /511\/958/);
+    const report = guard.status.lastReport;
+    const batch = report.checks.find((item) => item.name === 'batch-list');
+    assert.equal(batch.status, 'pass');
+    assert.match(batch.coveredByProtection, /^psev_[0-9a-f]{32}$/);
+    const evidence = new ProtectionEvidenceStore({ rootDir: path.join(store.rootDir, 'protection-evidence') });
+    const committed = await evidence.coverageFor({ sessionId: session.id, compactionId: built.compactionId });
+    assert.equal(committed.ok, true);
+    assert.ok(committed.coverage.entries.some((entry) => entry.id === batch.coveredByProtection && entry.kind === 'batch'));
+    assert.equal(queryAll(store, { text: '511/958', limit: 10 }).length, 0, '普通记忆库不自动落批次数字条目');
+    assert.equal(store.get(batch.coveredByProtection), null);
     assert.equal(injectedOf(session).length, 0, 'S2：不再自动回注批次指针');
     assert.equal(session.appended.length, 0);
     guard.stop();
@@ -275,11 +296,16 @@ test('S4-A 自动压缩：保护写入与记忆保留（5 类可主动查），�
     assert.equal('reinjected' in guard.status.lastReport, false, 'S4-A：报告不再有 reinjected 正向字段');
     assert.equal(injectedOf(session).length, 0, 'S4-A 失败：不得自动回注');
     assert.equal(session.appended.length, 0);
-    const kept = queryAll(store);
-    assert.ok(kept.length >= 3, `S4-A：保护条目应写入记忆（现 ${kept.length} 条）`);
-    for (const entry of kept) {
-      assert.equal(queryAll(store, { ids: [entry.id] }).length, 1, `S4-A 失败：${entry.id} 找回失败`);
+    const evidence = new ProtectionEvidenceStore({ rootDir: path.join(store.rootDir, 'protection-evidence') });
+    const committed = await evidence.coverageFor({ sessionId: session.id, compactionId: built.compactionId });
+    assert.equal(committed.ok, true);
+    assert.deepEqual(committed.coverage.entries.map((entry) => entry.kind), ['latest-user', 'batch', 'rollback']);
+    assert.equal(queryAll(store).length, 0, 'S4-A：保护表不在普通 / 会话记忆库中落条');
+    for (const entry of committed.coverage.entries) {
+      assert.equal(store.get(entry.id), null);
+      assert.equal(queryAll(store, { ids: [entry.id] }).length, 0, `S4-A：${entry.id} 不是可查询普通条`);
     }
+    assert.equal(guard.status.lastReport.protectedEntries.length, 3, '报告只回显本周期证据 IDs');
     assert.equal(guard.status.stats.protectionWrites, 1);
     guard.stop();
   });
@@ -313,9 +339,19 @@ test('S4-M 手动压缩（真实样本）：1.1.2 无原话/规则重建、零�
     assert.equal(audit.some((entry) => entry.event === 'manual-compaction-loss'), false, '旧事件名不得新写');
     assert.equal(injectedOf(session).length, 0, 'S4-M 失败：不得自动回注');
     assert.equal(session.appended.length, 0, 'S4-M：不重建任何原话/规则副本');
-    assert.ok(audit.some((entry) => entry.event === 'protection-write'), 'S4-M：保护写入仍在');
-    assert.ok(audit.some((entry) => entry.event === 'protection-materialized'), 'S4-M：保护物化仍在');
-    assert.ok(queryAll(store).length >= 1, 'S4-M：MEM 写入/记录保留，可主动查询');
+    const write = audit.find((entry) => entry.event === 'protection-write');
+    assert.ok(write?.source === 'protection-evidence' && write.compactionId === start.data.compactionId);
+    // 真实样本的 snapshot 只命中 latest-user；kinds 由本周期素材决定，不硬凑三类。
+    assert.deepEqual(write.kinds, ['latest-user']);
+    assert.equal(audit.some((entry) => entry.event === 'protection-materialized'), false, '旧普通保护物化不得再发生');
+    const evidence = new ProtectionEvidenceStore({ rootDir: path.join(store.rootDir, 'protection-evidence') });
+    const committed = await evidence.coverageFor({ sessionId: session.id, compactionId: start.data.compactionId });
+    assert.equal(committed.ok, true);
+    assert.deepEqual(committed.coverage.materializedIds, write.ids);
+    assert.deepEqual(committed.coverage.entries.map((entry) => entry.kind), write.kinds);
+    assert.equal(queryAll(store).length, 0, 'S4-M：真实手动周期不自动写旧五类普通条');
+    for (const id of write.ids) assert.equal(store.get(id), null);
+    assert.ok(guard.status.lastReport.protectedEntries.length > 0, '报告消费真实安全证据');
     guard.stop();
   });
 });
@@ -443,7 +479,13 @@ test('S5 摘要不可读：仍保护写入记忆、报告 degraded；1.1.2 不�
     assert.equal(guard.status.lastReport.degraded, true);
     assert.equal(injectedOf(session).length, 0, 'S5：1.1.2 不得自动回注');
     assert.equal(session.appended.length, 0);
-    assert.ok(queryAll(store).length >= 1, 'S5：保护写入的 MEM 记录仍在，可主动按 ID 查');
+    const audit = await readAudit(store);
+    const write = audit.find((entry) => entry.event === 'protection-write');
+    const evidence = new ProtectionEvidenceStore({ rootDir: path.join(store.rootDir, 'protection-evidence') });
+    const committed = await evidence.coverageFor({ sessionId: session.id, compactionId: built.compactionId });
+    assert.equal(committed.ok, true, '摘要不可读不影响独立安全证据的持久提交');
+    assert.deepEqual(committed.coverage.materializedIds, write.ids);
+    assert.equal(queryAll(store).length, 0, 'S5：不自动写旧普通保护条；degraded 报告不掩盖该变化');
     guard.stop();
   });
 });
@@ -462,7 +504,8 @@ test('S6 后端不可用/配置非法：回退或插件不加载，DSH 正常', 
       project: 'test-project',
       compression: { enabled: true, hostVersion: '0.2.1-rc.3', backendVersion: '' },
     });
-    assert.equal(ctx.handlers.filter((item) => item.event === 'session/event').length, 1, 'P3：guard/early 共用 RootGuardPool 的唯一订阅');
+    assert.equal(ctx.handlers.filter((item) => item.event === 'session/event').length, 2,
+      'RootGuardPool 一份 guard/early 订阅 + 唯一 summary capture 观察订阅；不能更多');
     // 1.1.1 R3：措辞改为「provider not visible」（带原因码），"仍装载 + 有 warn"的原意不变。
     assert.ok(ctx.logs.some(([level, message]) => level === 'warn' && message.includes('compaction provider not visible')));
   } finally {

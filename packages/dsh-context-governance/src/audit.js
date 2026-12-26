@@ -199,6 +199,24 @@ export const AUDIT_FIELD_WHITELIST = Object.freeze({
   via: 'text',
   // P3-a（rc.11）：header 注入的条目数（与 `lines`=实际行数分账，两者都要落盘）。
   pointers: 'number',
+  // REQ-20261225-01 摘要检查点：仅定位/提交/保留元数据；摘要正文、片段、hash 永不进审计。
+  /** 宿主 compaction/summary 事件的记录时间（毫秒；不是插件保存时间）。 */
+  hostTime: 'number',
+  generation: 'number',
+  visible: 'boolean',
+  committed: 'text',
+  changed: 'text',
+  /** 当前会话有效/显式保留值（规范十进制字符串；只元数据，不含正文）。 */
+  retentionT: 'text',
+  retentionN: 'text',
+  explicitT: 'boolean',
+  explicitN: 'boolean',
+  retentionCommitted: 'text',
+  cleanupCommitted: 'text',
+  /** 清理事件的分块总数（id-array 单字段最多 30 项；按 30 条分块时保留总数）。 */
+  total: 'number',
+  cycles: 'id-array',
+  reasons: 'text-array',
 });
 
 /** 已知审计事件（T5 正式化清单；未知事件仍记录，但只能带白名单字段）。 */
@@ -327,6 +345,15 @@ export const AUDIT_EVENTS = Object.freeze([
   'memory-store-readonly',
   'memory-store-pool-warn',
   'memory-store-open-failed',
+  // REQ-20261225-01 摘要检查点记忆：写入/失败/去重、触达清理、保留设置与查询失败（只元数据）。
+  'summary-write',
+  'summary-write-failed',
+  'summary-write-dedup',
+  'summary-write-resend-deleted',
+  'summary-cleanup',
+  'summary-cleanup-failed',
+  'summary-retention',
+  'summary-query-failed',
 ]);
 
 function redactText(value) {
@@ -584,5 +611,3 @@ export function createRootAudit(identity, { maxBytes, now } = {}) {
     return null;
   }
 }
-
-

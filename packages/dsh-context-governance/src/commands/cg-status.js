@@ -13,6 +13,7 @@ import { rootIdOf } from '../roots/identity.js';
 import { openSessionMemory, renderMemoryHeader } from '../memory/session-store.js';
 import { importFromRole, importLegacy, openSharedMemory, promotePointers } from '../memory/import.js';
 import { identityDiagnostic } from '../root-state.js';
+import { SUMMARY_RETENTION_TTL_KEY, SUMMARY_RETENTION_MAX_KEY, SUMMARY_RETENTION_RESET_ACTION } from '../summary-retention-service.js';
 import {
   CONFIG_ONLY_KEYS,
   PROFILE_NAMES,
@@ -375,7 +376,9 @@ export function createStatusCommand({ store = null, guard = null, getGuard = nul
   // 1.1.1 R3：provider 可见性口径（返回 `{state:'present'|'absent', cause:null|'provider-not-mounted'|'provider-scope-invisible'}`）。
   getProviderStatus = null,
   // rc.10：会话记忆审计共享去重器 + 会话根解析（`/cg memory` 的 root/rootId 与 miss 去重）+ home 可注入。
-  auditMemoryEvent = null, resolveSessionRoot = null, home = null, getUserStoreDir = null } = {}) {
+  auditMemoryEvent = null, resolveSessionRoot = null, home = null, getUserStoreDir = null,
+  // REQ-20261225-01：摘要保留设置共用服务（与摘要 core 同 root）；缺失时 summary 键明确报错。
+  summaryRetention = null } = {}) {
   const policyFor = (sessionId) => {
     if (typeof getPolicyForSession !== 'function') return policy;
     try {
@@ -412,6 +415,86 @@ export function createStatusCommand({ store = null, guard = null, getGuard = nul
       }
     }
     return typeof getEarlyStatus === 'function' ? getEarlyStatus() : null;
+  };
+
+  /** REQ-20261225-01：摘要保留设置服务（按完整会话；没有服务即明确报错，绝不全局兜底）。 */
+  const summaryRetentionFor = (sessionId) => summaryRetention ?? null;
+  const summaryLine = (result) => (result.ok === true
+    ? `summary-retention: T=${result.T} (days) N=${result.N} (count) explicitT=${result.explicitT} explicitN=${result.explicitN}`
+    : `summary-retention: unavailable (${String(result.reason ?? result.status ?? 'failure')})`);
+  /**
+   * 摘要保留写入/重置：core 已提交 retention 但清理失败或结果不明时，必须明确给失败/不明，
+   * 不能报成“值未写”，也不能假装全部成功。`ok:true` 仅当 retention 与清理都确认成功。
+   */
+  const summaryWriteText = (verb, result) => {
+    const lines = [`context-governance set`, `${verb}: ${result.ok === true ? 'success' : String(result.status ?? 'failure')}`];
+    if (result.ok === true) {
+      lines.push(`summary-retention: T=${result.T} (days) N=${result.N} (count) explicitT=${result.explicitT} explicitN=${result.explicitN}`);
+      lines.push(`changed: ${String(result.changed)} removed: ${Array.isArray(result.removed) ? result.removed.length : 0}`);
+      return { kind: 'success', text: lines.join('\n') };
+    }
+    // 缺字段/committed:'unknown' 一律按“结果不明”，绝不猜成“未写、原值仍在”。
+    // 仅有明确分层证据（retentionCommitted:false，或 committed:false/invalid 且无保留层）才可称未写。
+    const shown = (value) => (value === undefined || value === null ? 'unknown' : String(value));
+    const certainNotWritten = result.retentionCommitted === false
+      || (result.retentionCommitted === undefined && (result.committed === false || result.status === 'invalid'));
+    lines.push(`summary-retention: T=${shown(result.T)} (days) N=${shown(result.N)} (count) explicitT=${shown(result.explicitT)} explicitN=${shown(result.explicitN)}`);
+    lines.push(`retentionCommitted: ${shown(result.retentionCommitted)} cleanupCommitted: ${shown(result.cleanupCommitted)} changed: ${shown(result.changed)}`);
+    if (result.retentionCommitted === true) {
+      if (result.cleanupCommitted === false) {
+        lines.push('note: retention value was saved, but cleanup did not complete; it will be re-evaluated on next touch (NOT rolled back)');
+      } else if (result.cleanupCommitted === true && result.ok === false) {
+        lines.push('note: retention value was saved and cleanup reported success, but the overall result was not success; re-read before assuming');
+      } else {
+        lines.push('note: retention value was saved, but cleanup outcome is unknown; it will be re-evaluated on next touch (NOT rolled back)');
+      }
+    } else if (certainNotWritten) {
+      lines.push('note: retention value was not written; previous value remains');
+    } else {
+      lines.push('note: retention commit outcome is unknown; do not assume the previous value is still in effect');
+    }
+    if (typeof result.reason === 'string' && result.reason !== '') lines.push(`reason: ${result.reason}`);
+    return { kind: 'error', text: lines.join('\n') };
+  };
+  /**
+   * `/cg set summary.ttlDays=<T> [summary.maxCount=<N>]` / `/cg set summaryReset`：
+   * 只处理当前会话摘要保留（core per-session retention.json）。普通 /cg set 的 A1/A2
+   * 路径与这里完全分开：`/cg set reset|clear` 绝不清本会话 T/N。
+   */
+  const handleSummaryRetentionSet = async (pairs, sessionId, via = null) => {
+    const service = summaryRetentionFor(sessionId);
+    if (service === null || typeof service.get !== 'function' || typeof service.set !== 'function'
+      || typeof service.reset !== 'function') {
+      return {
+        kind: 'error',
+        text: '[context-governance] summary retention is unavailable (summary service not wired); value not changed',
+      };
+    }
+    if (pairs === null) {
+      const result = await service.reset(sessionId, { via });
+      return summaryWriteText('reset summary retention to default (T=30 days, N=100 entries)', result);
+    }
+    if (pairs.length === 0) {
+      return {
+        kind: 'error',
+        text: 'context-governance set: summaryReset 不接受其他键/值（只重置当前会话摘要保留设置）',
+      };
+    }
+    // 严格校验：不 Number/parseInt，不 trim，保留原字符串；键名之外的值原样传给 core。
+    const values = {};
+    for (const [key, value] of pairs) {
+      if (key === SUMMARY_RETENTION_TTL_KEY) values.T = value;
+      else if (key === SUMMARY_RETENTION_MAX_KEY) values.N = value;
+      else return { kind: 'error', text: `context-governance set: ${key} 不能和摘要保留键混用（保留设置与普通会话覆盖分开写）` };
+      if (/^[1-9][0-9]*$/.test(value) !== true) {
+        return {
+          kind: 'error',
+          text: `context-governance set: ${key}=${value} 无效：需要规范十进制正整数字符串（不接受 0/负数/小数/指数/加号/空白/前导零）；未修改摘要保留设置`,
+        };
+      }
+    }
+    const result = await service.set(sessionId, values, { via });
+    return summaryWriteText('summary retention set', result);
   };
 
   const parseBoolean = (text) => {
@@ -655,8 +738,8 @@ export function createStatusCommand({ store = null, guard = null, getGuard = nul
       ].join('\n'),
     };
   };
-  /** `/cg set key=value [key=value…] | /cg set reset`：会话层覆盖（最高优先级）。 */
-  const handleSet = (argText, sessionId = null, { via = null } = {}) => {
+  /** `/cg set key=value [key=value…] | /cg set reset | /cg set summaryReset`：会话层覆盖（最高优先级）+ 摘要保留。 */
+  const handleSet = async (argText, sessionId = null, { via = null } = {}) => {
     const policy = policyFor(sessionId);
     const audit = auditFor(sessionId);
     /**
@@ -666,20 +749,36 @@ export function createStatusCommand({ store = null, guard = null, getGuard = nul
      */
     const emitPolicySet = (sink, details) => appendPolicySet(sink, sessionId,
       typeof via === 'string' && via !== '' ? { ...details, via } : details);
+    if (sessionId === null) return { kind: 'error', text: NO_SESSION_TEXT };
+    // REQ-20261225-01：摘要保留动作与键只走 per-session summary core；不写 A1/A2，不依赖 policy。
+    if (argText.trim() === SUMMARY_RETENTION_RESET_ACTION) {
+      return handleSummaryRetentionSet(null, sessionId, via);
+    }
     if (policy === null || typeof policy.resolve !== 'function' || typeof policy.sessionValues !== 'function') {
       return { kind: 'error', text: '[context-governance] session layer is unavailable (policy not wired)' };
     }
-    if (sessionId === null) return { kind: 'error', text: NO_SESSION_TEXT };
     // 读不建桶：非法键/被拒的 set 不得留下空会话桶。
     const sessionValues = policy.sessionValues(sessionId, { create: false });
     if (argText === '' || argText === 'show' || argText === 'list') {
+      const service = summaryRetentionFor(sessionId);
+      let retentionLine = 'summary-retention: unavailable (summary service not wired)';
+      if (service !== null && typeof service.get === 'function') {
+        try {
+          const read = await service.get(sessionId);
+          retentionLine = summaryLine(read);
+        } catch {
+          retentionLine = 'summary-retention: unavailable (read failed)';
+        }
+      }
       return {
         kind: 'success',
         text: [
           'context-governance set',
           `session: ${sessionText(sessionValues)}`,
+          retentionLine,
           'usage: /cg set compact.at=0.55 | /cg set compact.early=off | /cg set reset',
-          '（estimateSafety / lowThresholdAck 只能改配置文件；会话覆盖在重启后失效）',
+          'summary: /cg set summary.ttlDays=<days> summary.maxCount=<count> | /cg set summaryReset',
+          '（摘要 T/N 是本会话摘要保留；reset/clear 只清普通会话覆盖，不改摘要 T/N；estimateSafety / lowThresholdAck 只能改配置文件；会话覆盖在重启后失效）',
         ].join('\n'),
       };
     }
@@ -723,6 +822,10 @@ export function createStatusCommand({ store = null, guard = null, getGuard = nul
     const duplicated = pairs.map(([key]) => key).find((key, index, keys) => keys.indexOf(key) !== index);
     if (duplicated !== undefined) {
       return { kind: 'error', text: `context-governance set: 重复键 ${duplicated}（一条命令里每个键只能设一次）` };
+    }
+    // REQ-20261225-01：summary.* 键走摘要保留 core，绝不进 A1/A2/policy；混写其它键直接拒绝。
+    if (pairs.some(([key]) => key === SUMMARY_RETENTION_TTL_KEY || key === SUMMARY_RETENTION_MAX_KEY || key.startsWith('summary.'))) {
+      return handleSummaryRetentionSet(pairs, sessionId, via);
     }
     const next = { ...sessionValues };
     for (const [key, rawValue] of pairs) {
@@ -968,7 +1071,7 @@ export function createStatusCommand({ store = null, guard = null, getGuard = nul
       if (raw === 'set' || raw.startsWith('set ') || raw === 'reset') {
         try {
           // P5：UI 写入口经 sessionWriteRef 调用本命令时带 `via`（来源类型），透传到 policy-set 审计。
-        return handleSet(raw === 'reset' ? 'reset' : raw.slice(3).trim(), sessionId, {
+        return await handleSet(raw === 'reset' ? 'reset' : raw.slice(3).trim(), sessionId, {
           via: typeof invocation?.via === 'string' && invocation.via !== '' ? invocation.via : null,
         });
         } catch (error) {
@@ -1035,7 +1138,7 @@ export function createStatusCommand({ store = null, guard = null, getGuard = nul
       if (raw !== '' && raw !== 'status') {
         return {
           kind: 'error',
-          text: 'Usage: /cg status [last-cost] | /cg roots | /cg policy show | /cg set <key>=<value> | /cg set reset' +
+          text: 'Usage: /cg status [last-cost] | /cg roots | /cg policy show | /cg set <key>=<value> | /cg set reset | /cg set summaryReset' +
             ' | /cg header [status|on|off] | /cg compact [status|arm|disarm] | /cg profile [status|reset|<name>]' +
             ' | /cg project-template [show|create compact.at=0.5|clear]（项目模板：显式创建/清除）' +
             '   (未指定参数时等价于 /cg status)',

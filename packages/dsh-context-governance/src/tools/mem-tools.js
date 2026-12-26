@@ -17,6 +17,14 @@ import {
   checkMachineEntryReadable,
 } from '../memory/contract.js';
 import { MemoryReadOnlyError, MemoryStoreError } from '../memory/store.js';
+import { SUMMARY_TYPE } from '../summary/constants.js';
+import {
+  executeSummaryQuery,
+  splitSummaryIds,
+  summaryQueryKind,
+  summaryUnavailableError,
+  summarySessionIdOf,
+} from '../summary-tools-adapter.js';
 
 export const MEM_WRITE_NAME = 'mem_write';
 export const MEM_QUERY_NAME = 'mem_query';
@@ -33,6 +41,7 @@ const QUERY_DESCRIPTION = [
   'Read project memory: list index rows (id/status/type/title) or fetch full details by ids.',
   'When ids are supplied, the session pointer library is checked first; the governing root memory store is also queried read-only for ids it cannot return (protected MEM entries included).',
   'Details are returned ONLY when ids are supplied.',
+  'Type "摘要" queries session summaries only. Without type, ids containing SUM-… summary ids fetch those same-session summaries by id (ordinary ids in the same call still use the ordinary path); list/text search without type never includes summaries. Summary lists return locator metadata only; full summary text is returned only by ids.',
 ].join(' ');
 
 /**
@@ -112,11 +121,12 @@ const queryParameters = {
     ids: {
       type: 'array',
       items: { type: 'string' },
-      description: 'Fetch these entries WITH details (max 20).',
+      description: 'Fetch these entries WITH details (max 20). Summary ids (SUM-…) fetch full same-session summary text by ids alone; type "摘要" can also select the summary-only domain.',
     },
     type: {
       type: 'string',
-      enum: [...ENTRY_TYPES],
+      // REQ-20261225-01 FR-11：查询可按独立固定类型「摘要」筛选；mem_write 的 type 枚举不变。
+      enum: [...ENTRY_TYPES, SUMMARY_TYPE],
     },
     status: {
       type: 'string',
@@ -144,11 +154,11 @@ function toolError(error) {
   return error;
 }
 
-/** 默认子会话判定：宿主 SessionHeader.origin/parentSession。 */
+/** 默认子会话判定：只认宿主 SessionHeader.origin。parentSession 不是官方子代理身份。 */
 export function isSubagentExec(exec) {
   const header = exec?.agent?.session?.header;
   if (header === null || typeof header !== 'object') return false;
-  return header.origin === 'subagent' || header.parentSession !== undefined;
+  return header.origin === 'subagent';
 }
 
 function execSessionId(exec) {
@@ -231,8 +241,13 @@ async function runWrite(store, args, exec, expectedProject = undefined) {
  * @param {import('../memory/store.js').MemoryStore|null} store 默认 store（P1 单根）
  * @param {object} [options]
  * @param {(exec:object)=>object} [options.resolveStore] P2 根路由（返回 {ok:true,store,entry} 或 {ok:false,code,message,...}）
- * @param {(exec:object)=>boolean} [options.isSubagent] 子会话判定（默认看宿主 SessionHeader）
+ * @param {(exec:object)=>boolean|Promise<boolean>} [options.isSubagent] 子会话判定（默认看宿主 SessionHeader）
  * @param {{append?:Function}} [options.audit] 根级拒绝审计（memory-tool-rejected）
+ * @param {(exec:object)=>object|null|Promise<object|null>} [options.resolveSummaryStore]
+ *   REQ-20261225-01：按当前 exec 返回摘要 store（createSummaryStore(...)）；未注入/返回 null 时
+ *   摘要查询（type:'摘要' 或无 type 的摘要 ids）显式失败 SUMMARY_UNAVAILABLE（不伪装空结果、
+ *   不回落普通 store）。普通查询永远不触摘要 store。
+ * @param {{append?:Function}} [options.summaryAudit] 摘要清理/查询失败审计落点；缺省用 options.audit。
  */
 export function createMemoryTools(store, options = {}) {
   const resolveStore = typeof options.resolveStore === 'function' ? options.resolveStore : defaultResolver(store);
@@ -250,6 +265,11 @@ export function createMemoryTools(store, options = {}) {
     }
   };
   const audit = options.audit ?? null;
+  const summaryAudit = options.summaryAudit ?? audit;
+  const summaryStoreFor = async (exec) => {
+    if (typeof options.resolveSummaryStore !== 'function') return null;
+    return options.resolveSummaryStore(exec);
+  };
 
   const rejectWith = (tool, exec, code, message, extra = {}, targetAudit = audit) => {
     try {
@@ -257,7 +277,7 @@ export function createMemoryTools(store, options = {}) {
         tool,
         code,
         sessionId: execSessionId(exec),
-        subagent: subagentOf(exec),
+        subagent: extra.subagent === true,
         reason: extra.reason,
         root: extra.root ?? null,
         rootId: extra.rootId ?? null,
@@ -302,6 +322,83 @@ export function createMemoryTools(store, options = {}) {
     }
   };
 
+  // 普通查询路径：会话指针库优先 + 根库补缺 + MemoryStore；摘要不参与此函数。
+  const executeOrdinaryQuery = async (args, exec) => {
+    // C38：会话指针库优先；返回短行（id/type/title/detail=summary），miss 由库标记。
+    const pointerStore = await sessionMemoryFor(exec);
+    if (pointerStore !== null) {
+      const ids = Array.isArray(args?.ids) ? args.ids : null;
+      const needle = typeof args?.text === 'string' ? args.text.trim().toLowerCase() : '';
+      const type = typeof args?.type === 'string' && args.type !== '' ? args.type : null;
+      const entries = pointerStore.query({ text: needle, type, ids }).map((entry) => ({
+        id: entry.id,
+        status: entry.miss === true ? 'miss' : entry.status,
+        type: entry.type ?? 'fact',
+        title: entry.title ?? '',
+        detail: entry.summary ?? '',
+      }));
+      if (ids === null || ids.length === 0) return { count: entries.length, entries };
+      // 1.1.2 G1：压缩保护条目只写根 MemoryStore（不是会话指针库）。显式按 ID 查询时，
+      // 指针库先查；指针库没有的 ID 再对本会话根库做只读合并（不改 listing / mem_write 的指针优先语义）。
+      const found = new Set(entries.map((entry) => entry.id));
+      const missingIds = ids.filter((id) => !found.has(id));
+      if (missingIds.length > 0) {
+        let resolution = null;
+        try {
+          resolution = await resolveStore(exec);
+          if (resolution?.ok === true && resolution.store !== null && typeof resolution.store?.query === 'function') {
+            const merged = resolution.store.query({
+              ids: missingIds,
+              ...(args?.type === undefined ? {} : { type: args.type }),
+              ...(args?.status === undefined ? {} : { status: args.status }),
+              ...(args?.text === undefined ? {} : { text: args.text }),
+              ...(args?.limit === undefined ? {} : { limit: args.limit }),
+            });
+            for (const entry of Array.isArray(merged?.entries) ? merged.entries : []) {
+              if (found.has(entry.id)) continue;
+              // MemoryStore.query({ids}) 分支目前只过滤 type/status，不过滤 text；根补缺按同一 title/detail 关键词口径补做。
+              if (needle !== '' && !`${entry.title ?? ''}\n${String(entry.detail ?? '')}`.toLowerCase().includes(needle)) continue;
+              found.add(entry.id);
+              entries.push({
+                id: entry.id,
+                status: entry.status,
+                type: entry.type,
+                title: entry.title,
+                detail: entry.detail ?? '',
+              });
+            }
+          }
+        } catch {
+          // 根不可用/未纳管时保留指针库已有结果；不把无根错误变成新的查询拒绝路径。
+        } finally {
+          releaseQuietly(resolution);
+        }
+      }
+      // 显式 ids 的结果（指针+根合并后）统一套 limit，避免混合 ids + limit 返回超过上限。
+      const limit = Math.min(Math.max(Number(args?.limit ?? 20) || 20, 1), 100);
+      const limitedEntries = entries.slice(0, limit);
+      return { count: limitedEntries.length, entries: limitedEntries };
+    }
+    let resolution = null;
+    try {
+      resolution = await storeFor(MEM_QUERY_NAME, exec);
+      const ids = Array.isArray(args?.ids) ? args.ids : undefined;
+      return resolution.store.query({
+        ...(ids === undefined ? {} : { ids }),
+        ...(args?.type === undefined ? {} : { type: args.type }),
+        ...(args?.status === undefined ? {} : { status: args.status }),
+        ...(args?.text === undefined ? {} : { text: args.text }),
+        ...(args?.limit === undefined ? {} : { limit: args.limit }),
+      });
+    } catch (error) {
+      throw toolError(error);
+    } finally {
+      releaseQuietly(resolution);
+    }
+  };
+
+  const clampQueryLimit = (limit) => Math.min(Math.max(Number(limit ?? 20) || 20, 1), 100);
+
   return {
     [MEM_WRITE_NAME]: {
       definition: {
@@ -329,13 +426,19 @@ export function createMemoryTools(store, options = {}) {
           }],
         },
         execute: async (args, exec) => {
-          if (subagentOf(exec)) {
+          let blocked = true;
+          try {
+            blocked = (await subagentOf(exec)) === true;
+          } catch {
+            blocked = true;
+          }
+          if (blocked) {
             throw rejectWith(
               MEM_WRITE_NAME,
               exec,
               'SUBAGENT_NO_MEMORY_WRITE',
               'subagent sessions may read memory but must not write it',
-              { reason: 'subagent' },
+              { reason: 'subagent', subagent: true },
             );
           }
           // C38①：正文由人工文件维护——有会话指针库时 mem_write 不再写正文，改走 /cg memory register。
@@ -408,6 +511,8 @@ export function createMemoryTools(store, options = {}) {
             additionalProperties: false,
             properties: {
               count: { type: 'integer' },
+              /** REQ-20261225-01：摘要查询的匹配总数（limit 前）；普通查询不返回该字段。 */
+              total: { type: 'integer' },
               entries: {
                 type: 'array',
                 items: {
@@ -438,77 +543,63 @@ export function createMemoryTools(store, options = {}) {
           if (Array.isArray(args?.ids) && args.ids.length > 20) {
             throw new Error('[BAD_ARGS] mem_query accepts at most 20 ids per call');
           }
-          // C38：会话指针库优先；返回短行（id/type/title/detail=summary），miss 由库标记。
-          const pointerStore = await sessionMemoryFor(exec);
-          if (pointerStore !== null) {
-            const ids = Array.isArray(args?.ids) ? args.ids : null;
-            const needle = typeof args?.text === 'string' ? args.text.trim().toLowerCase() : '';
-            const type = typeof args?.type === 'string' && args.type !== '' ? args.type : null;
-            const entries = pointerStore.query({ text: needle, type, ids }).map((entry) => ({
-              id: entry.id,
-              status: entry.miss === true ? 'miss' : entry.status,
-              type: entry.type ?? 'fact',
-              title: entry.title ?? '',
-              detail: entry.summary ?? '',
-            }));
-            if (ids === null || ids.length === 0) return { count: entries.length, entries };
-            // 1.1.2 G1：压缩保护条目只写根 MemoryStore（不是会话指针库）。显式按 ID 查询时，
-            // 指针库先查；指针库没有的 ID 再对本会话根库做只读合并（不改 listing / mem_write 的指针优先语义）。
-            const found = new Set(entries.map((entry) => entry.id));
-            const missingIds = ids.filter((id) => !found.has(id));
-            if (missingIds.length > 0) {
-              let resolution = null;
-              try {
-                resolution = await resolveStore(exec);
-                if (resolution?.ok === true && resolution.store !== null && typeof resolution.store?.query === 'function') {
-                  const merged = resolution.store.query({
-                    ids: missingIds,
-                    ...(args?.type === undefined ? {} : { type: args.type }),
-                    ...(args?.status === undefined ? {} : { status: args.status }),
-                    ...(args?.text === undefined ? {} : { text: args.text }),
-                    ...(args?.limit === undefined ? {} : { limit: args.limit }),
-                  });
-                  for (const entry of Array.isArray(merged?.entries) ? merged.entries : []) {
-                    if (found.has(entry.id)) continue;
-                    // MemoryStore.query({ids}) 分支目前只过滤 type/status，不过滤 text；根补缺按同一 title/detail 关键词口径补做。
-                    if (needle !== '' && !`${entry.title ?? ''}\n${String(entry.detail ?? '')}`.toLowerCase().includes(needle)) continue;
-                    found.add(entry.id);
-                    entries.push({
-                      id: entry.id,
-                      status: entry.status,
-                      type: entry.type,
-                      title: entry.title,
-                      detail: entry.detail ?? '',
-                    });
-                  }
-                }
-              } catch {
-                // 根不可用/未纳管时保留指针库已有结果；不把无根错误变成新的查询拒绝路径。
-              } finally {
-                releaseQuietly(resolution);
-              }
+          // REQ-20261225-01 FR-11/14/15/16/17：
+          // - 显式 type:'摘要' 走摘要域；
+          // - 无 type 但 ids 含 SUM-… 摘要 id 也走摘要域（FR-15/16 的 ids 全文不要求 type）；
+          // - 其余（无 type 列表/text、纯普通 ids、普通 type）完全沿用原普通路径，摘要不混入。
+          const queryKind = summaryQueryKind(args);
+          if (queryKind !== null) {
+            const sessionId = summarySessionIdOf(exec);
+            if (sessionId === null) {
+              throw summaryUnavailableError({
+                sessionId,
+                audit: summaryAudit,
+                code: 'missing-session',
+                message: 'summary query requires a session id',
+              });
             }
-            // 显式 ids 的结果（指针+根合并后）统一套 limit，避免混合 ids + limit 返回超过上限。
-            const limit = Math.min(Math.max(Number(args?.limit ?? 20) || 20, 1), 100);
-            const limitedEntries = entries.slice(0, limit);
-            return { count: limitedEntries.length, entries: limitedEntries };
-          }
-          let resolution = null;
-          try {
-            resolution = await storeFor(MEM_QUERY_NAME, exec);
-            const ids = Array.isArray(args?.ids) ? args.ids : undefined;
-            return resolution.store.query({
-              ...(ids === undefined ? {} : { ids }),
-              ...(args?.type === undefined ? {} : { type: args.type }),
-              ...(args?.status === undefined ? {} : { status: args.status }),
-              ...(args?.text === undefined ? {} : { text: args.text }),
-              ...(args?.limit === undefined ? {} : { limit: args.limit }),
+            let summaryStore = null;
+            try {
+              summaryStore = await summaryStoreFor(exec);
+            } catch (error) {
+              const code = typeof error?.code === 'string' && /^[A-Za-z0-9_.:-]{1,80}$/.test(error.code)
+                ? error.code : 'resolver-error';
+              throw summaryUnavailableError({ sessionId, audit: summaryAudit, code });
+            }
+            if (queryKind === 'type') {
+              return executeSummaryQuery({
+                summaryStore,
+                sessionId,
+                args,
+                audit: summaryAudit,
+              });
+            }
+            // 无 type、ids 含摘要 id：摘要 id 只派给摘要 core；普通 id 只走原普通路径。
+            const { summaryIds, ordinaryIds } = splitSummaryIds(args.ids);
+            const summaryResult = await executeSummaryQuery({
+              summaryStore,
+              sessionId,
+              args: ordinaryIds.length === 0 ? { ...args, ids: summaryIds } : { ...args, ids: summaryIds, limit: undefined },
+              audit: summaryAudit,
             });
-          } catch (error) {
-            throw toolError(error);
-          } finally {
-            releaseQuietly(resolution);
+            if (ordinaryIds.length === 0) return summaryResult;
+            const ordinaryResult = await executeOrdinaryQuery({ ...args, ids: ordinaryIds, limit: undefined }, exec);
+            const summaryById = new Map(summaryResult.entries.map((entry) => [entry.id, entry]));
+            const ordinaryById = new Map(ordinaryResult.entries.map((entry) => [entry.id, entry]));
+            const merged = [];
+            const seen = new Set();
+            for (const id of args.ids) {
+              if (seen.has(id)) continue;
+              seen.add(id);
+              const entry = typeof id === 'string' && id.startsWith('SUM-')
+                ? summaryById.get(id)
+                : ordinaryById.get(id);
+              if (entry !== undefined) merged.push(entry);
+            }
+            const limited = merged.slice(0, clampQueryLimit(args?.limit));
+            return { count: limited.length, total: merged.length, entries: limited };
           }
+          return executeOrdinaryQuery(args, exec);
         },
       },
     },

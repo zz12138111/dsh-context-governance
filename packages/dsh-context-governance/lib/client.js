@@ -94,6 +94,102 @@ window.__ModuleLoader__.load({
       },
     };
     /**
+     * 摘要保留（REQ-20261225-01）：独立于压缩阈值。T=保留天数、N=保留条数，
+     * 只显示/写入**当前主视图会话**自己的 retention.json，绝不回退全局。
+     * 值全程是规范十进制字符串（不 Number）。
+     */
+    const SUMMARY_RETENTION_PATH = '/context-governance/summary-retention';
+    const SUMMARY_RETENTION_DEFAULTS = Object.freeze({ T: '30', N: '100' });
+    const SUMMARY_LABELS = {
+      zh: {
+        title: '摘要保留', desc: '按当前会话单独设置：超过天数或条数的旧摘要会被清理（先到先限）。',
+        ttl: '保留天数', count: '保留条数', save: '保存摘要保留', reset: '恢复默认（30 天 / 100 条）', resetShort: '摘要恢复默认',
+        saved: '已保存', loading: '读取中…', saving: '保存中…', unavailable: '无当前会话：摘要保留不可用（不会退化为全局写入）',
+        readFailed: '读取失败', retry: '重试', invalidT: '保留天数须为规范正整数', invalidN: '保留条数须为规范正整数',
+        partial: '保留值已保存，但清理未完成；值不会回滚，将在下次触碰时重新评估。', unknown: '提交结果未知；请重新读取，勿假定旧值仍有效。', notSaved: '保存失败，原值未改。', generic: '操作失败',
+      },
+      en: {
+        title: 'Summary retention', desc: 'Per current session: summaries older than the day limit or beyond the count limit are cleaned up.',
+        ttl: 'Retain days', count: 'Retain count', save: 'Save summary retention', reset: 'Restore defaults (30 days / 100 entries)', resetShort: 'Reset summary retention',
+        saved: 'Saved', loading: 'Loading…', saving: 'Saving…', unavailable: 'No current session: summary retention unavailable (never falls back to global)',
+        readFailed: 'Read failed', retry: 'Retry', invalidT: 'Retain days must be a canonical positive integer', invalidN: 'Retain count must be a canonical positive integer',
+        partial: 'Retention was saved, but cleanup did not finish; it is not rolled back and will be re-evaluated on next touch.', unknown: 'Commit outcome unknown; reload and verify instead of assuming the old value remains.', notSaved: 'Save failed; previous value unchanged.', generic: 'Operation failed',
+      },
+    };
+    const pickSummaryLabels = (ctx) => ((ctx?.locale?.language ?? 'zh').startsWith('zh') ? SUMMARY_LABELS.zh : SUMMARY_LABELS.en);
+    /** 严格规范十进制正整数：不 trim、不 Number、不 parseInt。 */
+    const isCanonicalPositiveDecimal = (value) => typeof value === 'string' && /^[1-9][0-9]*$/.test(value);
+    const validateSummaryRetention = (T, N) => {
+      if (isCanonicalPositiveDecimal(T) !== true) return { ok: false, error: 'invalid-T' };
+      if (isCanonicalPositiveDecimal(N) !== true) return { ok: false, error: 'invalid-N' };
+      return { ok: true, T, N };
+    };
+    /** 主视图会话选择器：宿主 DocumentTitle 同口径（retainedBy.mainView>0），返回原始 id 字符串或 null。 */
+    const selectCurrentSessionId = (state) => {
+      const byId = state?.byId;
+      if (byId === null || typeof byId !== 'object') return null;
+      const row = Object.values(byId).find((item) => (item?.retainedBy?.mainView ?? 0) > 0);
+      return typeof row?.id === 'string' && row.id !== '' ? row.id : null;
+    };
+    const summaryRetentionUrl = (sessionId) => `${SUMMARY_RETENTION_PATH}?session=${encodeURIComponent(sessionId)}`;
+    const summaryRetentionPayload = ({ sessionId, T, N, reset = false } = {}) => (
+      reset === true ? { sessionId, reset: true } : { sessionId, T, N }
+    );
+    const summaryErrorText = (result, labels = SUMMARY_LABELS.zh) => {
+      const body = result?.body ?? result ?? {};
+      if (body.retentionCommitted === true && body.cleanupCommitted !== true) return labels.partial;
+      if (body.retentionCommitted === 'unknown' || body.status === 'ambiguous' || body.committed === 'unknown') return labels.unknown;
+      if (body.retentionCommitted === false) return labels.notSaved;
+      const code = typeof body.error === 'string' ? body.error : '';
+      if (code === 'invalid-T') return labels.invalidT;
+      if (code === 'invalid-N') return labels.invalidN;
+      if (code !== '') return `${labels.generic} (${code})`;
+      if (typeof result?.error === 'string' && result.error !== '') return `${labels.generic} (${result.error})`;
+      return labels.generic;
+    };
+    const readSummaryRetention = async ({ sessionId, fetchImpl = globalThis.fetch } = {}) => {
+      if (typeof sessionId !== 'string' || sessionId === '') return { ok: false, error: 'no-session', requestSent: false };
+      if (typeof fetchImpl !== 'function') return { ok: false, error: 'no-fetch', requestSent: false };
+      try {
+        const response = await fetchImpl(summaryRetentionUrl(sessionId), {
+          method: 'GET', headers: { accept: 'application/json' }, cache: 'no-store',
+        });
+        const body = response ? await response.json().catch(() => null) : null;
+        if (response && response.ok === true && body?.ok === true
+          && isCanonicalPositiveDecimal(body.T) === true && isCanonicalPositiveDecimal(body.N) === true) {
+          return { ok: true, T: body.T, N: body.N, explicitT: body.explicitT === true, explicitN: body.explicitN === true, requestSent: true };
+        }
+        const error = typeof body?.error === 'string' ? body.error : (response ? `HTTP ${response.status}` : 'no-response');
+        return { ok: false, error, body, requestSent: true };
+      } catch (failure) {
+        return { ok: false, error: String(failure?.message ?? failure), requestSent: true };
+      }
+    };
+    const postSummaryRetention = async ({ sessionId, T, N, reset = false, fetchImpl = globalThis.fetch } = {}) => {
+      if (typeof sessionId !== 'string' || sessionId === '') return { ok: false, error: 'no-session', requestSent: false };
+      if (reset !== true) {
+        const checked = validateSummaryRetention(T, N);
+        if (checked.ok !== true) return { ok: false, error: checked.error, requestSent: false };
+      }
+      if (typeof fetchImpl !== 'function') return { ok: false, error: 'no-fetch', requestSent: false };
+      if (csrfToken === null) { try { await fetchSnapshot(fetchImpl, { sessionId }); } catch { /* 无 token 时写请求会 403 并显示原因 */ } }
+      try {
+        const response = await fetchImpl(SUMMARY_RETENTION_PATH, {
+          method: 'POST', headers: writeHeaders(),
+          body: JSON.stringify(summaryRetentionPayload({ sessionId, T, N, reset })),
+        });
+        let body = null;
+        try { body = await response.json(); } catch { body = null; }
+        if (response && response.ok === true && body?.ok === true) {
+          return { ok: true, T: body.T, N: body.N, explicitT: body.explicitT === true, explicitN: body.explicitN === true, body, requestSent: true };
+        }
+        const error = typeof body?.error === 'string' ? body.error : (response ? `HTTP ${response.status}` : 'no-response');
+        return { ok: false, error, body, requestSent: true };
+      } catch (failure) {
+        return { ok: false, error: String(failure?.message ?? failure), requestSent: true };
+      }
+    };
+    /**
      * C32：来源层的用户可见标签（唯一映射、禁别名）。与 `src/ui-labels.js` 同字面，
      * `test/d2-ui-labels.test.mjs` 逐项比对两侧（浏览器侧不能 import 宿主源码）。
      */
@@ -1036,6 +1132,115 @@ window.__ModuleLoader__.load({
       return portaled;
     };
 
+    /**
+     * 摘要保留面板体：只在拿到宿主根作用域标准 props.useSessions 时挂载。
+     * 会话切换会重读；异步返回只有当捕获的 sessionId 仍是当前显示会话且序号未过期才落地。
+     */
+    const SummaryRetentionBody = ({ labels, useSessions, fetchImpl = globalThis.fetch }) => {
+      const sessionId = useSessions(selectCurrentSessionId);
+      const [T, setT] = react.useState('');
+      const [N, setN] = react.useState('');
+      const [phase, setPhase] = react.useState('loading');
+      const [tone, setTone] = react.useState('');
+      const [message, setMessage] = react.useState('');
+      const [reloadTick, setReloadTick] = react.useState(0);
+      const latest = react.useRef(null);
+      // 会话显示/读取代的单调序号：每个会话 effect 递增，写请求捕获自己发出的 epoch；
+      // 只有 epoch 仍等于当前 tokenRef 的响应才能改 UI（切走再回来不会让旧 POST 盖新值/假“已保存”）。
+      const tokenRef = react.useRef(0);
+      // 当前在途 POST 的 epoch：同一显示代内防重复提交；切走再回来 epoch 已变，
+      // 旧 POST 的响应被丢弃（不覆盖新读入的值/未保存编辑），新 POST 正常可用。
+      const busyEpoch = react.useRef(null);
+      latest.current = sessionId;
+      react.useEffect(() => {
+        if (typeof sessionId !== 'string' || sessionId === '') {
+          setT(''); setN(''); setPhase('unavailable'); setTone(''); setMessage(''); return undefined;
+        }
+        const mine = tokenRef.current + 1;
+        tokenRef.current = mine;
+        setT(''); setN(''); setPhase('loading'); setTone(''); setMessage('');
+        let alive = true;
+        readSummaryRetention({ sessionId, fetchImpl }).then((result) => {
+          if (alive !== true || latest.current !== sessionId || tokenRef.current !== mine) return;
+          if (result.ok === true) { setT(result.T); setN(result.N); setPhase('idle'); }
+          else { setPhase('error'); setMessage(summaryErrorText(result, labels)); }
+        });
+        return () => { alive = false; };
+      }, [sessionId, reloadTick]);
+      if (typeof sessionId !== 'string' || sessionId === '') {
+        return h('div', { 'data-role': 'summary-retention' }, h('div', { style: S.title }, labels.title), h('div', { style: S.metaLine }, labels.unavailable));
+      }
+      const validT = isCanonicalPositiveDecimal(T);
+      const validN = isCanonicalPositiveDecimal(N);
+      const canEdit = phase === 'idle';
+      const submit = async (reset) => {
+        if (canEdit !== true || busyEpoch.current === tokenRef.current) return;
+        if (reset !== true) {
+          const checked = validateSummaryRetention(T, N);
+          if (checked.ok !== true) {
+            setTone('error'); setMessage(checked.error === 'invalid-T' ? labels.invalidT : labels.invalidN);
+            return;
+          }
+        }
+        const target = sessionId;
+        const epoch = tokenRef.current;
+        busyEpoch.current = epoch;
+        setPhase('saving'); setTone(''); setMessage('');
+        try {
+          const result = await postSummaryRetention({ sessionId: target, T, N, reset, fetchImpl });
+          // 迟到响应：显示会话已变或读取代已推进（含切走再回来）→ 丢弃，绝不改 UI/报已保存。
+          if (latest.current !== target || tokenRef.current !== epoch) return;
+          if (result.ok === true) {
+            setT(result.T); setN(result.N); setTone('saved'); setMessage(labels.saved); setPhase('idle');
+            return;
+          }
+          setTone('error'); setMessage(summaryErrorText(result, labels)); setPhase('idle');
+          // 失败/半提交后回读同会话实际值；异步保护同上，绝不把旧会话结果显示到新会话。
+          const fresh = await readSummaryRetention({ sessionId: target, fetchImpl });
+          if (latest.current !== target || tokenRef.current !== epoch) return;
+          if (fresh.ok === true) { setT(fresh.T); setN(fresh.N); }
+          else if (isCanonicalPositiveDecimal(result.body?.T) && isCanonicalPositiveDecimal(result.body?.N)) {
+            setT(result.body.T); setN(result.body.N);
+          }
+        } finally {
+          if (busyEpoch.current === epoch) busyEpoch.current = null;
+        }
+      };
+      return h('div', { 'data-role': 'summary-retention', style: { ...S.dialog, width: 'auto', boxShadow: 'none', marginTop: 16 } },
+        h('div', { style: S.title }, labels.title),
+        h('div', { style: S.metaLine }, labels.desc),
+        h('div', { style: S.metaLine }, labels.ttl),
+        h('input', {
+          type: 'text', inputMode: 'numeric', value: T, 'aria-label': labels.ttl, 'aria-invalid': validT ? 'false' : 'true',
+          style: validT ? S.input : { ...S.input, ...S.inputError },
+          onChange: (event) => { setT(event.target.value); setTone(''); setMessage(''); },
+        }),
+        h('div', { style: S.metaLine }, labels.count),
+        h('input', {
+          type: 'text', inputMode: 'numeric', value: N, 'aria-label': labels.count, 'aria-invalid': validN ? 'false' : 'true',
+          style: validN ? S.input : { ...S.input, ...S.inputError },
+          onChange: (event) => { setN(event.target.value); setTone(''); setMessage(''); },
+        }),
+        h('div', { role: 'alert', 'aria-live': 'polite', style: tone === 'error' ? S.error : S.metaLine }, message === '' ? (phase === 'loading' ? labels.loading : '') : message),
+        h('div', { style: S.actions },
+          phase === 'error'
+            ? h('button', { type: 'button', style: S.button, onClick: () => setReloadTick(reloadTick + 1) }, labels.retry)
+            : null,
+          h('button', {
+            type: 'button', style: S.buttonPrimary, onClick: () => submit(false),
+            disabled: canEdit !== true || validT !== true || validN !== true,
+          }, phase === 'saving' ? labels.saving : labels.save),
+          h('button', { type: 'button', style: S.button, onClick: () => submit(true), disabled: canEdit !== true }, labels.reset),
+        ));
+    };
+    const SummaryRetentionPanel = ({ pluginCtx = null, useSessions = null } = {}) => {
+      const labels = pickSummaryLabels(pluginCtx);
+      if (typeof useSessions !== 'function') {
+        return h('div', { 'data-role': 'summary-retention' }, h('div', { style: S.title }, labels.title), h('div', { style: S.metaLine }, labels.unavailable));
+      }
+      return h(SummaryRetentionBody, { labels, useSessions });
+    };
+
     /** 设置页卡片：**只写全局 plugin 层**（C11③/C28），与气泡的会话级写入明确分开。 */
     const createSettingsCard = (state, store, pluginCtx = null) => (props) => {
       const ctx = pluginCtx ?? props?.ctx ?? props;
@@ -1078,7 +1283,9 @@ window.__ModuleLoader__.load({
         h('div', { style: S.actions },
           h('button', { type: 'button', style: S.button, onClick: () => setDraft(String(defaultPercentFor(view ?? null))) }, `${labels.restore} ${model.defaultPercent}%`),
           h('button', { type: 'button', style: S.buttonPrimary, onClick: save, disabled: !model.canSave }, saved ? labels.saved : (labels.saveGlobal ?? labels.save)),
-        ));
+        ),
+        // 摘要保留独立面板：用宿主 root scope 的 useSessions 绑定当前主视图会话；旧全局阈值控件保持不动。
+        h(SummaryRetentionPanel, { pluginCtx: ctx, useSessions: props?.useSessions ?? null }));
     };
 
     const inject = ['slots', 'locale', 'configForms'];
@@ -1187,6 +1394,19 @@ window.__ModuleLoader__.load({
       createChip,
       createBubble,
       createSettingsCard,
+      SUMMARY_RETENTION_PATH,
+      SUMMARY_RETENTION_DEFAULTS,
+      SUMMARY_LABELS,
+      isCanonicalPositiveDecimal,
+      validateSummaryRetention,
+      selectCurrentSessionId,
+      summaryRetentionUrl,
+      summaryRetentionPayload,
+      summaryErrorText,
+      readSummaryRetention,
+      postSummaryRetention,
+      SummaryRetentionPanel,
+      SummaryRetentionBody,
     };
   },
 });

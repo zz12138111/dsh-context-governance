@@ -9,6 +9,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { apply } from '../src/index.js';
+import { ProtectionEvidenceStore } from '../src/compress/protection-evidence.js';
 import { MemoryStore } from '../src/memory/store.js';
 import { openSessionMemory } from '../src/memory/session-store.js';
 import { MEM_QUERY_NAME, MEM_WRITE_NAME, createMemoryTools } from '../src/tools/mem-tools.js';
@@ -42,6 +43,7 @@ function makeCtx() {
     on(name, handler) { handlers.push({ event: name, handler }); return () => {}; },
     get(name) {
       if (name === 'compaction') return new BasicCompactionEngine();
+      if (name === 'sessionProjections') return { getProjections: () => ({ values: { subagent: null }, meta: {} }) };
       return undefined;
     },
     tools: {
@@ -63,7 +65,7 @@ async function readEvents(file) {
   }
 }
 
-test('G1 阻断回归：apply 默认生产接线（DSH_CG_SESSION_MEMORY 未设）带非空 session id 的 mem_query 按 ID 查到根库受保护 MEM + active/proposed 根条，指针库优先语义保留', async () => {
+test('G1 版本化：apply 生产接线 mem_query 指针优先 + active/proposed 根条按 ID 补缺不变；保护只进独立证据且不伪装成普通 MEM', async () => {
   const rootDir = await tempDir('cg-g1-root-');
   const profileDir = await tempDir('cg-g1-profile-');
   const envBefore = {
@@ -120,8 +122,11 @@ test('G1 阻断回归：apply 默认生产接线（DSH_CG_SESSION_MEMORY 未设�
     built.session.cwd = rootDir;
     // 宿主工具 exec.agent.session 是会话对象（带 id/cwd/header）；生产 resolveStore 用它归域到根库。
     exec.agent.session = built.session;
-    const handler = ctx.handlers.find((item) => item.event === 'session/event')?.handler;
-    assert.equal(typeof handler, 'function');
+    const sessionHandlers = ctx.handlers.filter((item) => item.event === 'session/event');
+    assert.equal(sessionHandlers.length, 2, '生产装配：RootGuardPool 路由 + 唯一 summary capture');
+    const handler = (session, event) => {
+      for (const item of [...sessionHandlers]) item.handler(session, event);
+    };
     handler(built.session, eventOf(built, 'compaction/start'));
     handler(built.session, eventOf(built, 'compaction/summary'));
     handler(built.session, checkpointOf(built));
@@ -134,18 +139,35 @@ test('G1 阻断回归：apply 默认生产接线（DSH_CG_SESSION_MEMORY 未设�
     while (Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 10));
       audit = await readEvents(auditFile);
-      if (audit.some((entry) => entry.event === 'protection-materialized')) break;
+      if (audit.some((entry) => entry.event === 'protection-write')
+        && audit.some((entry) => entry.event === 'compaction-cost')) break;
     }
     const write = audit.find((entry) => entry.event === 'protection-write');
-    const materialized = audit.find((entry) => entry.event === 'protection-materialized');
     assert.ok(write, '真实 apply 压缩周期应有 protection-write');
-    assert.ok(materialized, '真实 apply 压缩周期应完成 protection-materialized');
-    assert.ok(Array.isArray(write.ids) && write.ids.length >= 3, '本周期保护条目写入根记忆库');
-    const protectedIds = write.ids.slice(0, 20);
+    assert.equal(write.source, 'protection-evidence', '生产 apply 必须显式接专用安全域');
+    assert.equal(write.phase, 'pre-summary');
+    assert.equal(write.compactionId, built.compactionId);
+    assert.deepEqual(write.kinds, ['latest-user', 'batch', 'rollback']);
+    const evidenceIds = write.ids;
+    assert.ok(Array.isArray(evidenceIds) && evidenceIds.length === 3);
+    assert.ok(evidenceIds.every((id) => /^psev_[0-9a-f]{32}$/.test(id)));
+    assert.equal(audit.some((entry) => entry.event === 'protection-materialized'
+      || entry.event === 'protection-write-failed' || entry.event === 'protection-evidence-coverage-unavailable'), false,
+    '旧普通库物化不得再发生，新安全域写/读也不得失败');
+    const stateDir = path.join(profileDir, '.dsh', 'context-governance');
+    const safeDirs = (await fs.readdir(path.join(stateDir, 'protection-evidence')))
+      .filter((name) => name.startsWith('g1-profile-'));
+    assert.equal(safeDirs.length, 1, '生产路径按 profile+rootId 在普通记忆根之外创建安全域');
+    const evidence = new ProtectionEvidenceStore({ rootDir: path.join(stateDir, 'protection-evidence', safeDirs[0]) });
+    const committed = await evidence.coverageFor({ sessionId, compactionId: built.compactionId });
+    assert.equal(committed.ok, true, '真实 apply 周期的安全证据可按完整身份从独立盘校验读回');
+    assert.deepEqual(committed.coverage.materializedIds, evidenceIds);
+    assert.deepEqual(committed.coverage.entries.map((entry) => entry.kind), write.kinds);
+    assert.equal(committed.coverage.entries.every((entry) => entry.deduped === false), true);
 
     // 证明指针库确实是真实默认库并保持优先：先让指针库为空，再 append 1 条人工指针。
     const pointerStore = openSessionMemory({ home: path.join(profileDir, '.dsh'), sessionId, audit: () => {}, legacyBase: null });
-    assert.equal(pointerStore.count(), 0, '保护条不写会话指针库（G1 根因）');
+    assert.equal(pointerStore.count(), 0, '新旧保护都不写会话指针库（G1 根因）');
     const bodyFile = path.join(profileDir, 'body.md');
     await fs.writeFile(bodyFile, 'pointer body line\n', 'utf8');
     const pointerResult = pointerStore.append({
@@ -167,24 +189,32 @@ test('G1 阻断回归：apply 默认生产接线（DSH_CG_SESSION_MEMORY 未设�
     assert.equal(proposedResult.entries[0].status, 'proposed');
     assert.equal(proposedResult.entries[0].detail, 'proposed root detail reachable by id');
 
-    const protectedResult = await queryDef.execute({ ids: protectedIds }, exec);
-    assert.equal(protectedResult.count, protectedIds.length, '生产默认接线带 session 按 ID 查到全部根受保护 MEM');
-    assert.deepEqual(protectedResult.entries.map((entry) => entry.id).sort(), [...protectedIds].sort());
-    for (const entry of protectedResult.entries) {
-      assert.ok(entry.title.length > 0 && entry.detail.length > 0);
-      assert.ok(['active', 'proposed', 'superseded', 'expired'].includes(entry.status));
+    // R-03：专用安全证据不是普通记忆条，生产 mem_query 必须按显式不存在处理，
+    // 不得把 psev id 映射/包装成普通 MEM；根库仍只含两条既有种子。
+    const protectedResult = await queryDef.execute({ ids: evidenceIds }, exec);
+    assert.equal(protectedResult.count, 0, '安全证据 ID 不得被 mem_query 当作普通记忆返回');
+    assert.deepEqual(protectedResult.entries, []);
+    const rootEntries = await MemoryStore.open({ rootDir: storeRoot, project });
+    try {
+      assert.deepEqual(rootEntries.allEntries().map((entry) => entry.id).sort(), [activeSeed.id, proposedSeed.id].sort(),
+        '整个真实周期未在普通根库新增旧五类保护条，预置种子原样');
+      assert.equal(rootEntries.protectionPending, 0, '不得保留旧保护 journal');
+      assert.equal(rootEntries.protectionCycles().length, 0);
+      for (const id of evidenceIds) assert.equal(rootEntries.get(id), null);
+    } finally {
+      await rootEntries.close();
     }
 
     // 指针优先 + 根库补缺的合并：同一请求里指针条目与根条目都可达，且指针 miss 不吞根条。
-    const mixedIds = [pointerResult.id, activeSeed.id, proposedSeed.id, ...protectedIds];
+    const mixedIds = [pointerResult.id, activeSeed.id, proposedSeed.id];
     const mixed = await queryDef.execute({ ids: mixedIds }, exec);
-    assert.equal(mixed.count, mixedIds.length, '指针 + 根 active/proposed/受保护条按 ID 合并可达');
+    assert.equal(mixed.count, mixedIds.length, '指针 + 根 active/proposed 按 ID 合并可达');
     const mixedById = new Map(mixed.entries.map((entry) => [entry.id, entry]));
     assert.equal(mixedById.get(pointerResult.id).detail, 'pointer summary detail');
     assert.equal(mixedById.get(activeSeed.id).detail, 'active root detail reachable by id');
-    for (const id of protectedIds) assert.ok(mixedById.has(id), `mixed 查询缺 ${id}`);
+    assert.equal(mixedById.get(proposedSeed.id).detail, 'proposed root detail reachable by id');
     // G1 残低回归：显式 ids 合并后 limit 必须作用于整体（指针优先），text 必须作用于根补缺结果。
-    const mixedLimit = await queryDef.execute({ ids: [pointerResult.id, activeSeed.id, proposedSeed.id, ...protectedIds], limit: 1 }, exec);
+    const mixedLimit = await queryDef.execute({ ids: [pointerResult.id, activeSeed.id, proposedSeed.id], limit: 1 }, exec);
     assert.equal(mixedLimit.count, 1, 'mixed ids + limit=1 只返回 1 条（整体 limit，不是每库各 1）');
     assert.equal(mixedLimit.entries[0].id, pointerResult.id, '指针优先，整体 limit 截断保留指针条目');
     const rootLimit = await queryDef.execute({ ids: [activeSeed.id, proposedSeed.id], limit: 1 }, exec);
@@ -196,7 +226,7 @@ test('G1 阻断回归：apply 默认生产接线（DSH_CG_SESSION_MEMORY 未设�
     const textMixed = await queryDef.execute({ ids: [pointerResult.id, activeSeed.id], text: 'pointer summary' }, exec);
     assert.equal(textMixed.count, 1);
     assert.equal(textMixed.entries[0].id, pointerResult.id, '指针 text 命中保留、根不匹配条不混入');
-    const textMiss = await queryDef.execute({ ids: [activeSeed.id, proposedSeed.id, ...protectedIds], text: 'definitely-no-such-text-xyz' }, exec);
+    const textMiss = await queryDef.execute({ ids: [activeSeed.id, proposedSeed.id], text: 'definitely-no-such-text-xyz' }, exec);
     assert.equal(textMiss.count, 0, 'text 不匹配时根 ids 结果不得返回');
     const missing = await queryDef.execute({ ids: ['MEM-20000101-999'] }, exec);
     assert.equal(missing.count, 0);

@@ -35,11 +35,8 @@ export const DEFAULT_PIN_LIMIT = 1000;
 const LAST_SEEN_PERSIST_MS = 60 * 60 * 1000;
 const AUDIT_TAIL_BYTES = 4096;
 
-function isSubagentSession(session) {
-  const header = session?.header;
-  if (header === null || typeof header !== 'object') return false;
-  return header.origin === 'subagent' || header.parentSession !== undefined;
-}
+// Official identity only. A lineage reference (parentSession) is not evidence
+// that a user fork is an official subagent.
 
 function sessionIdOf(session) {
   const header = session?.header;
@@ -126,6 +123,7 @@ export class RootRegistry {
   /** rc.11：`no-session-id` 审计去重（cwd → 已记）——空会话反复探测不得刷审计。 */
   #noSessionSeen = new Set();
   #unmanagedAudited = new Map();
+  #isOfficialSubagent = null;
 
   constructor({
     stateFile,
@@ -142,6 +140,7 @@ export class RootRegistry {
     pinLimit = DEFAULT_PIN_LIMIT,
     allowedBase = null,
     manageAllRoots = false,
+    isOfficialSubagent = null,
   } = {}) {
     this.#stateFile = typeof stateFile === 'string' ? path.resolve(stateFile) : null;
     this.#state = state ?? emptyV2State(null);
@@ -160,6 +159,7 @@ export class RootRegistry {
     this.#pinLimit = Math.max(Number(pinLimit) || DEFAULT_PIN_LIMIT, 1);
     // P3：production 由 index 打开，所有 active 根都纳管；默认 false 保留 P1/P2 单根契约测试。
     this.#manageAllRoots = manageAllRoots === true;
+    this.#isOfficialSubagent = typeof isOfficialSubagent === 'function' ? isOfficialSubagent : null;
     this.#loadedIds = new Set(Object.keys(this.#state.roots));
     this.#attachRootId = this.#state.primaryRootId;
     this.#writable = loaded === null || loaded.writable !== false;
@@ -449,10 +449,17 @@ export class RootRegistry {
     return this.#rootPresence(this.#resolveSessionRootInner(session));
   }
 
+  #isSubagentSession(session) {
+    if (this.#isOfficialSubagent !== null) {
+      try { return this.#isOfficialSubagent(session) === true; } catch { return false; }
+    }
+    return session?.header?.origin === 'subagent';
+  }
+
   #resolveSessionRootInner(session) {
     const sid = sessionIdOf(session);
     const cwd = sessionCwd(session);
-    const isSubagent = isSubagentSession(session);
+    const isSubagent = this.#isSubagentSession(session);
     // rc.11 修：无 session id 时旧实现 `pinned = null` 且判 `!== undefined` 成立 → 读
     // `pinned.entry` 抛 TypeError（rc.10 真机 `root-guard-error{phase:resolve}`）。
     // 现在显式收敛：不在会话作用域 → 不猜根、不崩，写 `no-session-id` 由上层显式处理。
@@ -485,7 +492,9 @@ export class RootRegistry {
         drift,
       };
     }
-    if (isSubagent) {
+    // 旧实现把“有 parentSession”同时当作继承父根的资格与子代理身份。
+    // 根资格保持（已纳管分支不能因修正身份标签变成 no-root）；身份只认官方信号。
+    if (parentSessionIdOf(session) !== null) {
       const parentId = parentSessionIdOf(session);
       const parentPin = parentId === null || parentId === sid ? undefined : this.#pins.get(parentId);
       if (parentPin !== undefined) {
@@ -496,7 +505,7 @@ export class RootRegistry {
           status: managed ? 'managed' : 'unmanaged',
           entry: parentPin.entry,
           source: 'parent',
-          isSubagent: true,
+          isSubagent,
           cwd,
           drift: null,
         };

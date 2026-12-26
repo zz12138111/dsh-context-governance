@@ -98,10 +98,26 @@ function runCycle(ctx, session, built) {
   handler(session, eventOf(built, 'compaction/end'));
 }
 
-async function flush() {
-  for (let index = 0; index < 8; index += 1) await new Promise((resolve) => setImmediate(resolve));
-  await new Promise((resolve) => setTimeout(resolve, 5));
-  for (let index = 0; index < 4; index += 1) await new Promise((resolve) => setImmediate(resolve));
+/** Wait (bounded) for the existing public report/cost state instead of guessing a fixed wall-clock duration. */
+async function waitFor(predicate, timeoutMs = 10_000) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (await predicate()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  return false;
+}
+
+async function reportReady(guard, session) {
+  const outcome = await guard.waitForReport({ sessionId: session.id, timeoutMs: 10_000 });
+  assert.equal(outcome.ok, true, 'cycle report must become ready');
+  return outcome.report;
+}
+
+async function costReady(guard, built) {
+  assert.equal(await waitFor(() => Promise.resolve(guard.status.lastCost?.compactionId === built.compactionId)), true,
+    'cycle cost must be written');
+  return guard.status.lastCost;
 }
 
 async function withStore(fn) {
@@ -131,9 +147,8 @@ test('M1.2 tokenMeter：晚注册服务在 apply 后可用（按需获取 + inje
     const built = buildCompaction({ before: healthyMessages(), summary: FIVE_SECTION_SUMMARY, start: 2, end: 11 });
     const session = liveSession(built);
     runCycle(ctx, session, built);
-    await flush();
-    await guard.flush();
-    await flush();
+    await reportReady(guard, session);
+    await costReady(guard, built);
     const cost = (await readAudit(store)).find((entry) => entry.event === 'compaction-cost');
     assert.ok(cost);
     assert.ok(cost.tokensBefore > 0);
@@ -153,9 +168,8 @@ test('M1.2 tokenMeter：无 inject 时按需读取也能拿到晚注册服务', 
     const built = buildCompaction({ before: healthyMessages(), summary: FIVE_SECTION_SUMMARY, start: 2, end: 11 });
     const session = liveSession(built);
     runCycle(ctx, session, built);
-    await flush();
-    await guard.flush();
-    await flush();
+    await reportReady(guard, session);
+    await costReady(guard, built);
     const cost = (await readAudit(store)).find((entry) => entry.event === 'compaction-cost');
     assert.ok(cost);
     assert.equal(cost.tokensBeforeSource, 'tokenMeter');
@@ -190,14 +204,10 @@ test('M1.2 usage 兜底：meters 缺失时 tokensBefore/After 来自 assistant/m
     // 压缩前最后一次模型调用
     handler(session, usageEvent(19_999, { inputTokens: 100, cacheReadTokens: 20, cacheWriteTokens: 5, outputTokens: 7 }));
     runCycle(ctx, session, built);
-    await flush();
-    await guard.flush();
-    await flush();
+    await reportReady(guard, session);
     // compaction/end 后第一条 assistant/message
     handler(session, usageEvent(20_001, { inputTokens: 50, cacheReadTokens: 10, cacheWriteTokens: 0, outputTokens: 3 }));
-    await flush();
-    await guard.flush();
-    await flush();
+    await costReady(guard, built);
     const cost = (await readAudit(store)).find((entry) => entry.event === 'compaction-cost');
     assert.ok(cost);
     assert.equal(cost.tokensBefore, 125);
@@ -218,9 +228,7 @@ test('M1.2 两路都缺：null + none，不伪造；stop 冲刷未等到 after �
     const built = buildCompaction({ before: healthyMessages(), summary: FIVE_SECTION_SUMMARY, start: 2, end: 11 });
     const session = liveSession(built);
     runCycle(ctx, session, built);
-    await flush();
-    await guard.flush();
-    await flush();
+    await reportReady(guard, session);
     let cost = (await readAudit(store)).find((entry) => entry.event === 'compaction-cost');
     assert.equal(cost, undefined, '未到 after usage 前不落半条成本');
     guard.stop();
@@ -244,10 +252,10 @@ test('M1.2 /cg status：last-cost 显示 before/after 与来源', async () => {
     guard.start();
     ctx.setMeter(meterFor(10));
     const built = buildCompaction({ before: healthyMessages(), summary: FIVE_SECTION_SUMMARY, start: 2, end: 11 });
-    runCycle(ctx, liveSession(built), built);
-    await flush();
-    await guard.flush();
-    await flush();
+    const session = liveSession(built);
+    runCycle(ctx, session, built);
+    await reportReady(guard, session);
+    await costReady(guard, built);
     const command = createStatusCommand({ store, getGuard: () => guard, audit: guard.auditLog });
     const result = await command.handler({ rawInput: 'status' });
     assert.equal(result.kind, 'success');
@@ -289,8 +297,9 @@ test('M1.2 能力探测双行：apply + ready，ready 能看到晚注册的 comp
     const initial = (await fs.readFile(auditFile, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
     assert.ok(initial.some((entry) => entry.event === 'capability@apply'));
     assert.equal(initial.some((entry) => entry.event === 'capability@ready'), false);
-    const handler = handlers.find((item) => item.event === 'session/event').handler;
-    handler({ id: 's1' }, { type: 'turn/start', data: {} });
+    const sessionHandlers = handlers.filter((item) => item.event === 'session/event');
+    assert.equal(sessionHandlers.length, 2, 'root guard 与摘要捕获各订阅一次 session/event');
+    for (const item of [...sessionHandlers]) item.handler({ id: 's1' }, { type: 'turn/start', data: {} });
     const after = (await fs.readFile(auditFile, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
     const ready = after.find((entry) => entry.event === 'capability@ready');
     assert.ok(ready);

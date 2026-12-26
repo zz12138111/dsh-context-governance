@@ -148,6 +148,9 @@ test('P2/T14 apply 接线：A/B 根各自读写、跨根 text 拒绝、project �
     get(name) {
       if (name === 'profileContext') return profile;
       if (name === 'commands') return ctx.commands;
+      if (name === 'sessionProjections') {
+        return { getProjections: () => ({ values: { subagent: null }, meta: {} }) };
+      }
       return undefined;
     },
     effect: (factory) => cleanups.push(factory),

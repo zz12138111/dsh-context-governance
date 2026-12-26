@@ -180,6 +180,40 @@ test('S1.1：等待前已有的旧报告不算候选——纯等待仍记 timeou
   guard.stop();
 });
 
+test('S1：stop 结束在等报告的 waiter，不留下限时定时器，也不产出迟到的成功报告', async () => {
+  const ctx = makeCtx(new BasicCompactionEngine());
+  const guard = new CompressionGuard({
+    resolveScope: () => ({ mode: 'single-root', root: 'test-root', cwd: '', governed: true, skipReason: null, unattributed: false }),
+    ctx, hostVersion: '0.2.1-rc.2',
+  });
+  guard.start();
+  const built = buildCompaction({ before: healthyMessages(), summary: FREE_FORM_SUMMARY, start: 2, end: 11 });
+  emitAll(ctx, built);
+  await flushEnd();
+  const committed = guard.status.lastReport;
+  assert.equal(committed.compactionId, built.compactionId);
+  assert.equal(committed.compaction, 'committed');
+  const pending = guard.waitForReport({ sessionId: 'session-stop-wait', timeoutMs: 60000 });
+  let completions = 0;
+  void pending.then(() => { completions += 1; });
+  guard.stop();
+  guard.stop();
+  const outcome = await pending;
+  await Promise.resolve();
+  assert.equal(completions, 1, '取消的 waiter 只完成一次，重复 stop 幂等');
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.reason, 'timeout');
+  assert.equal(outcome.report, null, '停止不是成功报告，不能伪造 report');
+  assert.equal(ctx.logs.some(([level]) => level === 'warn' || level === 'error'), false,
+    '取消等待不写失败/保护降级告警；stop 的 info 不属于告警');
+  assert.equal(ctx.disposed, 1, '重复 stop 不会再退订一次监听');
+  const later = buildCompaction({ before: healthyMessages(), summary: FREE_FORM_SUMMARY,
+    start: 2, end: 11, compactionId: 'after-stop-K', startSeq: 1100, summarySeq: 1101, checkpointSeq: 1102, endSeq: 1103 });
+  later.events.forEach((event) => ctx.handlers[0]?.handler(later.session, event));
+  assert.equal(guard.reports().at(-1).compactionId, committed.compactionId, 'stop 不清除已有 committed 观测');
+  assert.equal(guard.reports().some((report) => report.compactionId === 'after-stop-K'), false, 'stop 后不处理迟到周期');
+});
+
 test('context-zip：识别五段摘要并保持 full', async () => {
   const ctx = makeCtx(new ContextZipEngine());
   const guard = new CompressionGuard({ resolveScope: () => ({ mode: 'single-root', root: 'test-root', cwd: '', governed: true, skipReason: null, unattributed: false }), ctx, hostVersion: '0.2.1-rc.2', backendVersion: '0.1.10' });

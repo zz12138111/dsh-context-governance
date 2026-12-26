@@ -51,6 +51,13 @@ function makeCtx(compaction, { withOn = true, laxCompaction = undefined, laxThro
   return ctx;
 }
 
+/** 宿主一个 session/event 会广播给每个订阅者；capture 与 RootGuardPool 各一份订阅。 */
+function emitSessionEvent(ctx, session, event) {
+  for (const item of [...ctx.handlers]) {
+    if (item.event === 'session/event') item.handler(session, event);
+  }
+}
+
 /** Poll audit to completion event instead of relying on a fixed wall-clock sleep. */
 async function waitForAuditEvent(auditFile, eventName, { timeoutMs = 5000, intervalMs = 5 } = {}) {
   const deadline = Date.now() + timeoutMs;
@@ -80,14 +87,15 @@ test('apply：注册工具 + 挂上压缩观察器 + dispose 释放记忆锁', a
       compression: { enabled: true, hostVersion: '0.2.1-rc.2', backendVersion: '' },
     });
     assert.deepEqual(ctx.registered, ['mem_write', 'mem_query']);
-    assert.equal(ctx.handlers.filter((item) => item.event === 'session/event').length, 1, 'P3：guard/early 共用 RootGuardPool 的唯一订阅');
+    assert.equal(ctx.handlers.filter((item) => item.event === 'session/event').length, 2,
+      'RootGuardPool 一份 guard/early 订阅 + summary capture 自有一份；不能更多');
 
     const built = buildCompaction({ before: healthyMessages(), summary: FIVE_SECTION_SUMMARY, start: 2, end: 11 });
-    ctx.handlers[0].handler(built.session, built.events.find((item) => item.type === 'compaction/start'));
-    ctx.handlers[0].handler(built.session, built.events.find((item) => item.type === 'compaction/summary'));
-    ctx.handlers[0].handler(built.session, built.events.find((item) => item.type === 'user/message' && item.data.source.kind === 'compact-checkpoint'));
+    emitSessionEvent(ctx, built.session, built.events.find((item) => item.type === 'compaction/start'));
+    emitSessionEvent(ctx, built.session, built.events.find((item) => item.type === 'compaction/summary'));
+    emitSessionEvent(ctx, built.session, built.events.find((item) => item.type === 'user/message' && item.data.source.kind === 'compact-checkpoint'));
     built.session.surface.nodes = built.postSurface;
-    ctx.handlers[0].handler(built.session, built.events.find((item) => item.type === 'compaction/end'));
+    emitSessionEvent(ctx, built.session, built.events.find((item) => item.type === 'compaction/end'));
     assert.equal(ctx.warnings.some((warning) => warning.includes('protection failed')), false);
 
     for (const dispose of ctx.disposers) await dispose();
@@ -118,12 +126,11 @@ test('0.1.13：batch 只有关键字、没有数字比例 → skip 且写 protec
     ];
     const built = buildCompaction({ before, summary: FREE_FORM_SUMMARY, start: 1, end: 3 });
     built.session.header = { id: 'session-t3-fixture', cwd: rootDir };
-    const handler = ctx.handlers[0].handler;
-    handler(built.session, built.events.find((item) => item.type === 'compaction/start'));
-    handler(built.session, built.events.find((item) => item.type === 'compaction/summary'));
-    handler(built.session, built.events.find((item) => item.type === 'user/message' && item.data.source.kind === 'compact-checkpoint'));
+    emitSessionEvent(ctx, built.session, built.events.find((item) => item.type === 'compaction/start'));
+    emitSessionEvent(ctx, built.session, built.events.find((item) => item.type === 'compaction/summary'));
+    emitSessionEvent(ctx, built.session, built.events.find((item) => item.type === 'user/message' && item.data.source.kind === 'compact-checkpoint'));
     built.session.surface.nodes = built.postSurface;
-    handler(built.session, built.events.find((item) => item.type === 'compaction/end'));
+    emitSessionEvent(ctx, built.session, built.events.find((item) => item.type === 'compaction/end'));
 
     const auditFile = path.join(rootDir, 'memory', 'governance', 'audit.jsonl');
     const lines = await waitForAuditEvent(auditFile, 'protection-skip');
@@ -157,12 +164,11 @@ test('0.1.14：无批次语义的比例 → protection-skip(no-batch-semantics)�
     ];
     const built = buildCompaction({ before, summary: FREE_FORM_SUMMARY, start: 1, end: 3, manual: true });
     built.session.header = { id: 'session-t3-fixture', cwd: rootDir };
-    const handler = ctx.handlers[0].handler;
-    handler(built.session, built.events.find((item) => item.type === 'compaction/start'));
-    handler(built.session, built.events.find((item) => item.type === 'compaction/summary'));
-    handler(built.session, built.events.find((item) => item.type === 'user/message' && item.data.source.kind === 'compact-checkpoint'));
+    emitSessionEvent(ctx, built.session, built.events.find((item) => item.type === 'compaction/start'));
+    emitSessionEvent(ctx, built.session, built.events.find((item) => item.type === 'compaction/summary'));
+    emitSessionEvent(ctx, built.session, built.events.find((item) => item.type === 'user/message' && item.data.source.kind === 'compact-checkpoint'));
     built.session.surface.nodes = built.postSurface;
-    handler(built.session, built.events.find((item) => item.type === 'compaction/end'));
+    emitSessionEvent(ctx, built.session, built.events.find((item) => item.type === 'compaction/end'));
 
     const auditFile = path.join(rootDir, 'memory', 'governance', 'audit.jsonl');
     const lines = await waitForAuditEvent(auditFile, 'protection-skip');
@@ -188,7 +194,8 @@ test('apply：compression.enabled=false 时不挂观察器', async () => {
       project: 'test-project',
       compression: { enabled: false, hostVersion: '', backendVersion: '' },
     });
-    assert.equal(ctx.handlers.filter((item) => item.event === 'session/event').length, 0);
+    assert.equal(ctx.handlers.filter((item) => item.event === 'session/event').length, 1,
+      'compression disabled 不挂 guard/early；只留 summary capture 的摘要观察（压缩关闭也能由宿主摘要事件生成摘要）');
     assert.deepEqual(ctx.registered, ['mem_write', 'mem_query']);
   } finally {
     for (const dispose of ctx.disposers) await dispose();
@@ -248,7 +255,8 @@ test('apply：provider 不可见也一定执行，并写 warn + 诊断行（不�
       diagnostics: { logFile },
     });
     assert.deepEqual(ctx.registered, ['mem_write', 'mem_query']);
-    assert.equal(ctx.handlers.filter((item) => item.event === 'session/event').length, 1, 'P3：guard/early 共用 RootGuardPool 的唯一订阅');
+    assert.equal(ctx.handlers.filter((item) => item.event === 'session/event').length, 2,
+      'RootGuardPool 一份 guard/early 订阅 + summary capture 自有一份；不能更多');
     // 1.1.1 R3：措辞改为「provider 不可见 + 原因码」，不再用 `compaction service`/`token="compaction"` 字样，
     // 但"不静默"的原意不变——warn 必须出现且带原因码。
     assert.ok(ctx.warnings.some((warning) => warning.includes('compaction provider not visible') && warning.includes('cause=provider-not-mounted')));

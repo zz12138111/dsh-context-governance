@@ -8,6 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { apply } from '../src/index.js';
+import { ProtectionEvidenceStore } from '../src/compress/protection-evidence.js';
 import { FIVE_SECTION_SUMMARY, buildCompaction, healthyMessages } from './compress-helpers.mjs';
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -67,6 +68,7 @@ function makeCtx({ home, engine }) {
       }
       if (name === 'agents') return { list: () => [] };
       if (name === 'agentPresets') return null;
+      if (name === 'sessionProjections') return { getProjections: () => ({ values: { subagent: null }, meta: {} }) };
       return undefined;
     },
   };
@@ -80,7 +82,7 @@ function sessionFor(built, id, cwd) {
   return built.session;
 }
 
-test('P3 两真实根：唯一 session/event 订阅；A/B 各自 protection/materialized/cost 审计', async () => {
+test('P3 两真实根：唯一 session/event 订阅；A/B 各自专用保护证据与 cost 审计，不串根/不写普通保护条', async () => {
   const base = await fs.mkdtemp(path.join(os.tmpdir(), 'cg-p3-multi-'));
   const home = path.join(base, 'home');
   await fs.mkdir(home, { recursive: true });
@@ -98,8 +100,10 @@ test('P3 两真实根：唯一 session/event 订阅；A/B 各自 protection/mate
       memoryHeader: { enabled: false },
     });
     const sessionHandlers = handlers.filter((item) => item.event === 'session/event');
-    assert.equal(sessionHandlers.length, 1, 'P3 生产只能有一份 session/event 订阅（early 不得再订）');
-    const route = sessionHandlers[0].handler;
+    assert.equal(sessionHandlers.length, 2,
+      'RootGuardPool 一份 guard/early 路由订阅 + summary capture 自有一份；不能更多');
+    // 宿主 session/event 是广播：两个订阅者（guard 路由与摘要捕获）都收到同一事件。
+    const route = (session, event) => { for (const item of [...sessionHandlers]) item.handler(session, event); };
 
     const builtA = buildCompaction({ compactionId: 'cmp-a', before: healthyMessages(), summary: FIVE_SECTION_SUMMARY });
     const builtB = buildCompaction({ compactionId: 'cmp-b', before: healthyMessages(), summary: FIVE_SECTION_SUMMARY });
@@ -113,18 +117,29 @@ test('P3 两真实根：唯一 session/event 订阅；A/B 各自 protection/mate
         if (event === undefined) continue;
         if (type === 'compaction/end') session.surface.nodes = built.postSurface;
         route(session, event);
+        if (type === 'compaction/start') {
+          // B 的 guard 首次建立经 RootGuardPool 异步队列；必须等它消费 start（快照在此时取）
+          // 后才投喂后续事件/替换 surface，否则同步夹具会在 start 尚未运行就改成 postSurface。
+          await waitFor(async () => (await readAudit(root)).some(
+            (row) => row.event === 'policy-resolved' && row.compactionId === built.compactionId,
+          ));
+        }
       }
-      await waitFor(async () => (await readAudit(root)).some((row) => row.event === 'protection-materialized'));
+      await waitFor(async () => {
+        const rows = await readAudit(root);
+        return rows.some((row) => row.event === 'protection-write' && row.source === 'protection-evidence')
+          && rows.some((row) => row.event === 'compaction-cost');
+      });
       route(session, { type: 'assistant/message', seq: 9000 + (session.id.endsWith('a') ? 1 : 2), data: { usage: { inputTokens: 7 } } });
       await wait(20);
     };
 
     await sendCompaction(sessionA, builtA, rootA);
     await sendCompaction(sessionB, builtB, rootB);
-    // 固定 wait(30) 在调度抖动时会偶发红（B 缺 protection-materialized）：改为轮询到两根四类审计行齐，硬超时 2s。
+    // 轮询到两根新合同（安全证据提交 + cost）审计行齐，硬超时 2s。
     await waitFor(async () => {
       const [rowsA, rowsB] = await Promise.all([readAudit(rootA), readAudit(rootB)]);
-      const ready = (rows) => ['protection-write', 'protection-materialized', 'compaction-cost']
+      const ready = (rows) => ['protection-write', 'compaction-cost']
         .every((event) => rows.some((row) => row.event === event));
       return ready(rowsA) && ready(rowsB);
     });
@@ -132,10 +147,43 @@ test('P3 两真实根：唯一 session/event 订阅；A/B 各自 protection/mate
     const auditA = await readAudit(rootA);
     const auditB = await readAudit(rootB);
     for (const [label, rows] of [['A', auditA], ['B', auditB]]) {
-      assert.ok(rows.some((row) => row.event === 'protection-write'), `${label} 缺 protection-write`);
-      assert.ok(rows.some((row) => row.event === 'protection-materialized'), `${label} 缺 protection-materialized`);
+      const write = rows.find((row) => row.event === 'protection-write');
+      assert.ok(write?.source === 'protection-evidence' && write.phase === 'pre-summary', `${label} 缺新安全证据 protection-write`);
+      // 默认夹具 shadow 2..11：最新用户 seq13 保留（仍列入清单）；被遮蔽的 batch/rollback 也需覆盖依据。
+      assert.deepEqual(write.kinds, ['latest-user', 'batch', 'rollback']);
+      assert.ok(write.ids.every((id) => /^psev_[0-9a-f]{32}$/.test(id)));
+      assert.equal(rows.some((row) => row.event === 'protection-materialized'), false, `${label} 旧普通保护物化不得再发生`);
+      assert.equal(rows.some((row) => row.event === 'protection-write-failed'
+        || row.event === 'protection-evidence-coverage-unavailable'), false, `${label} 安全域写/读不得失败`);
       assert.ok(rows.some((row) => row.event === 'compaction-cost'), `${label} 缺 compaction-cost`);
       assert.equal(rows.some((row) => row.event === 'reinjection'), false, `${label} 1.1.2 应零自动回注`);
+    }
+    // 用生产 apply 真正创建的专用安全根逐根读回：profile+rootId 各自一个目录。
+    const safeBase = path.join(home, 'context-governance', 'protection-evidence');
+    const safeDirs = (await fs.readdir(safeBase)).filter((name) => name.startsWith('p3-multi-'));
+    assert.equal(safeDirs.length, 2, '两个真实根必须各有独立安全域目录');
+    const evidenceStores = new Map(safeDirs.map((dir) => [dir, new ProtectionEvidenceStore({ rootDir: path.join(safeBase, dir) })]));
+    const checkEvidence = async (label, sessionId, built, ownWrite) => {
+      let matches = 0;
+      for (const [dir, evidence] of evidenceStores) {
+        const result = await evidence.coverageFor({ sessionId, compactionId: built.compactionId });
+        if (result.ok === true) {
+          matches += 1;
+          assert.deepEqual(result.coverage.materializedIds, ownWrite.ids, `${label} 对应根的安全证据 ID 与审计一致`);
+          assert.deepEqual(result.coverage.entries.map((entry) => entry.kind), ownWrite.kinds);
+        } else {
+          assert.deepEqual(result.coverage.entries, [], `${label} 不得在另一根获得覆盖`);
+        }
+      }
+      assert.equal(matches, 1, `${label} 的证据只能从本根的专用安全域读回`);
+    };
+    await checkEvidence('A', 'session-p3-a', builtA, auditA.find((row) => row.event === 'protection-write'));
+    await checkEvidence('B', 'session-p3-b', builtB, auditB.find((row) => row.event === 'protection-write'));
+    for (const root of [rootA, rootB]) {
+      const raw = (await fs.readFile(path.join(root, 'memory', 'governance', 'topics', 'fact.md'), 'utf8').catch(() => ''));
+      assert.equal(raw.includes('psev_'), false, '普通 topics 中不得出现安全证据（不写保护条）');
+      const pending = await fs.readdir(path.join(root, 'memory', 'governance', 'protection')).catch(() => []);
+      assert.deepEqual(pending.filter((name) => name.endsWith('.json')), [], '两根均不得写旧 protection journal');
     }
     assert.equal(auditA.some((row) => row.sessionId === 'session-p3-b' || row.compactionId === 'cmp-b'), false, 'A 审计不得出现 B');
     assert.equal(auditB.some((row) => row.sessionId === 'session-p3-a' || row.compactionId === 'cmp-a'), false, 'B 审计不得出现 A');

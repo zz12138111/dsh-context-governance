@@ -44,6 +44,7 @@ export class RootGuardPool {
   #guards = new Map();
   #opening = new Map();
   #queues = new Map();
+  #earlyQueues = new Map();
   #subscription = null;
   #started = false;
   #closed = false;
@@ -240,12 +241,13 @@ export class RootGuardPool {
       this.#enqueue(entry.rootId, () => this.dispose(entry.rootId, 'fail-closed'));
       return;
     }
-    // 主根已建时保持 P1/P2 的同步观测语义；early/turn-end 仍按根串行。
+    // 主根已建时保持 P1/P2 的同步观测语义。早压单独排队：check 会等本轮报告，
+    // 若把等待挂在事件队列上，同根的 summary/checkpoint/end 就永远轮不到 guard 处理。
     const existing = this.#guards.get(entry.rootId);
     if (existing !== undefined && !this.#queues.has(entry.rootId) && !this.#opening.has(entry.rootId)) {
       existing.lastUsed = this.#now();
       if (this.#handleGuard(existing, session, event) && event?.type === 'turn/end' && existing.early !== null) {
-        this.#enqueue(entry.rootId, () => this.#runEarly(existing, session));
+        this.#enqueueEarly(entry.rootId, () => this.#runEarly(existing, session));
       }
       return;
     }
@@ -266,7 +268,9 @@ export class RootGuardPool {
       if (record === null) return;
       record.lastUsed = this.#now();
       if (!this.#handleGuard(record, session, event)) return;
-      if (event?.type === 'turn/end' && record.early !== null) await this.#runEarly(record, session);
+      if (event?.type === 'turn/end' && record.early !== null) {
+        this.#enqueueEarly(entry.rootId, () => this.#runEarly(record, session));
+      }
     });
   }
 
@@ -319,6 +323,19 @@ export class RootGuardPool {
     this.#queues.set(rootId, next);
     void next.finally(() => {
       if (this.#queues.get(rootId) === next) this.#queues.delete(rootId);
+    });
+  }
+
+  #enqueueEarly(rootId, task) {
+    const previous = this.#earlyQueues.get(rootId) ?? Promise.resolve();
+    const next = previous.catch(() => {}).then(task).catch((error) => {
+      this.#logger?.warn?.(
+        `[context-governance] root early task failed (${rootId}): ${String(error?.message ?? error)}`,
+      );
+    });
+    this.#earlyQueues.set(rootId, next);
+    void next.finally(() => {
+      if (this.#earlyQueues.get(rootId) === next) this.#earlyQueues.delete(rootId);
     });
   }
 
@@ -500,7 +517,10 @@ export class RootGuardPool {
     const now = this.#now().getTime();
     let closed = 0;
     for (const [rootId, record] of [...this.#guards.entries()]) {
-      if (now - record.lastUsed.getTime() <= this.#idleMs) continue;
+      // 刚处理 turn/end 的根可能正有早压排队。早压只延长保活，不因 idle 回收它
+      // 仍在使用的 guard；早压真正结束后 lastUsed 未刷新，仍可在下次清扫回收。
+      const earlyBusy = this.#earlyQueues.has(rootId);
+      if (now - record.lastUsed.getTime() <= this.#idleMs || earlyBusy) continue;
       const pending = Number(record.guard?.status?.stats?.pending) || 0;
       const earlyPending = record.early?.hasPending?.() === true;
       if (pending > 0 || earlyPending) continue;
@@ -526,6 +546,7 @@ export class RootGuardPool {
       await this.dispose(rootId, reason);
     }
     this.#queues.clear();
+    this.#earlyQueues.clear();
     this.#opening.clear();
   }
 

@@ -321,7 +321,7 @@ test('0.2.1 P2-1 退化拒层必须落审计（policy-invalid reason=native-unco
   const ctx = {
     tools: { register: () => () => {} },
     logger: { info: () => {}, warn: (...args) => logs.push(args.join(' ')) },
-    on: (event, handler) => { handlers.push(handler); return () => {}; },
+    on: (event, handler) => { handlers.push({ event, handler }); return () => {}; },
     get: (name) => (name === 'commands' ? { register: () => () => {} } : undefined),
     effect: (callback) => { disposers.push(callback()); },
   };
@@ -334,7 +334,9 @@ test('0.2.1 P2-1 退化拒层必须落审计（policy-invalid reason=native-unco
       policy: { reservedTokens: 256_000, values: { 'compact.at': 0.5 } },
     });
     const session = { id: 'session-aaaaaaaa', header: { id: 'session-aaaaaaaa', cwd: rootDir } };
-    handlers[0](session, { type: 'request/context', seq: 1, data: { contextWindow: 131_072 } });
+    for (const item of [...handlers]) {
+      if (item.event === 'session/event') item.handler(session, { type: 'request/context', seq: 1, data: { contextWindow: 131_072 } });
+    }
     const auditFile = path.join(rootDir, 'memory', 'governance', 'audit.jsonl');
     const records = (await fs.readFile(auditFile, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
     const rejected = records.filter((record) => record.event === 'policy-invalid');
@@ -456,7 +458,7 @@ test('0.2.1 P3-7（apply 路径）：windowViolations 去重 Set 恢复后清空
   const ctx = {
     tools: { register: () => () => {} },
     logger: { info: () => {}, warn: () => {} },
-    on: (event, handler) => { handlers.push(handler); return () => {}; },
+    on: (event, handler) => { handlers.push({ event, handler }); return () => {}; },
     get: (name) => (name === 'commands' ? { register: () => () => {} } : undefined),
     effect: (callback) => { disposers.push(callback()); },
   };
@@ -468,7 +470,11 @@ test('0.2.1 P3-7（apply 路径）：windowViolations 去重 Set 恢复后清空
       policy: { reservedTokens: 16_384, values: { 'compact.at': 0.5 } },
     });
     const session = { id: 'session-aaaaaaaa', header: { id: 'session-aaaaaaaa', cwd: rootDir } };
-    const feed = (window) => handlers[0](session, { type: 'request/context', seq: 1, data: { contextWindow: window } });
+    const feed = (window) => {
+      for (const item of [...handlers]) {
+        if (item.event === 'session/event') item.handler(session, { type: 'request/context', seq: 1, data: { contextWindow: window } });
+      }
+    };
     feed(1_048_576); // 初始：0.5 <= 0.8
     feed(131_072);   // 第一次拒层：0.5 > 0.375 → audit 1
     feed(1_048_576); // 恢复：Set 应清空

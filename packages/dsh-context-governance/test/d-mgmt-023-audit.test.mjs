@@ -9,6 +9,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { CompressionGuard } from '../src/compress/runtime.js';
+import { ProtectionEvidenceStore } from '../src/compress/protection-evidence.js';
 import { sanitizeAuditDetails } from '../src/audit.js';
 import { MemoryStore } from '../src/memory/store.js';
 import { FIVE_SECTION_SUMMARY, buildCompaction, healthyMessages, skillCatalog } from './compress-helpers.mjs';
@@ -24,7 +25,10 @@ function makeCtx(warnings = []) {
   };
 }
 
-test('D-MGMT-023 ②：IDS 与落盘逐条对账——每个 id 可解析，moved=requested，无缺条审计', async () => {
+// R-03 版本化迁移：旧“protection-write 的每个 id 可在普通 MemoryStore 解析、moved=requested”
+// 断言的是自动写普通保护条/旧物化。现在对账同一不变量——审计列出的每个 ID 与本周期持久提交
+// 逐条一致、无缺条/无覆盖不可用——但对象是独立安全域；普通库不新增任何保护条。
+test('D-MGMT-023 ②：本周期安全证据清单与 protection-write 逐条对账，deduped=0，无缺条或不可用审计', async () => {
   const base = await tempDir('dmgmt023-audit-');
   const store = await MemoryStore.open({ rootDir: path.join(base, 'memory'), project: 'test-project' });
   const audits = [];
@@ -64,18 +68,33 @@ test('D-MGMT-023 ②：IDS 与落盘逐条对账——每个 id 可解析，move
     assert.ok(write, '必须有 protection-write');
     const ids = write.details.ids ?? [];
     assert.ok(ids.length > 0, 'ids 不得为空');
-    for (const id of ids) {
-      const entry = store.get(id);
-      assert.ok(entry !== null && entry !== undefined, `id 不可解析：${id}`);
-    }
-    assert.ok(Array.isArray(write.details.dedupedIds), 'dedupedIds 必须存在（可为空数组）');
-    assert.equal(write.details.dedupedIds.length, 0, '本用例无同标题重复');
-
-    const materialized = audits.find((item) => item.event === 'protection-materialized');
-    assert.ok(materialized, '必须有 protection-materialized');
-    assert.equal(materialized.details.moved, ids.length, 'moved 必须等于落盘条数');
-    assert.equal(materialized.details.requested, ids.length);
-    assert.equal(audits.filter((item) => item.event === 'protection-entry-missing').length, 0);
+    assert.equal(write.details.source, 'protection-evidence', 'ID 属于本周期专用安全证据域');
+    assert.equal(write.details.compactionId, built.compactionId);
+    assert.deepEqual(write.details.kinds, ['latest-user', 'batch', 'rollback']);
+    assert.equal(new Set(ids).size, ids.length, '同一周期三个 kind 各一张不同凭证');
+    assert.ok(ids.every((id) => /^psev_[0-9a-f]{32}$/.test(id)), '不得伪装成普通 MEM IDs');
+    const evidence = new ProtectionEvidenceStore({ rootDir: path.join(store.rootDir, 'protection-evidence') });
+    const committed = await evidence.coverageFor({
+      sessionId: built.session.id, compactionId: built.compactionId,
+    });
+    assert.equal(committed.ok, true, '审计列出的证据必须能按本周期身份从盘上逐条解析');
+    assert.equal(committed.materialized, true);
+    assert.deepEqual(committed.coverage.materializedIds, ids, '审计 IDs = 持久已提交 IDs，无漏记/多记');
+    assert.deepEqual(committed.coverage.entries.map((entry) => entry.id), ids);
+    assert.equal(committed.coverage.entries.length, write.details.count);
+    assert.equal(committed.coverage.entries.every((entry) => entry.deduped === false), true);
+    // 旧审计的 dedupedIds/moved/requested 属于普通条去重/物化账本；新域无这些字段。
+    // “本周期究竟有几个被去重、多少被移动”的等价事实改由上面的持久清单直接对账：
+    // entries 每项 deduped===false，IDs 与 count 全部等于已提交条目，不借其它周期。
+    assert.equal('dedupedIds' in write.details, false, '新安全域不签发旧去重账本字段');
+    assert.equal(committed.coverage.entries.some((entry) => entry.kind === 'rules'
+      || entry.kind === 'unpaired-calls'), false, '仅原 verifyProtection 会消费的三 kind 可成为覆盖输入');
+    assert.equal(store.allEntries().length, 0, '普通库不得新增旧五类保护条');
+    assert.equal(store.protectionPending, 0, '不得写旧保护 journal');
+    assert.equal(audits.some((item) => item.event === 'protection-write-failed'
+      || item.event === 'protection-evidence-coverage-unavailable'
+      || item.event === 'protection-materialized' || item.event === 'protection-entry-missing'), false,
+    '无新域写/读失败，也不得再走旧物化或缺条路径');
     assert.equal(warnings.some((message) => message.includes('not materialized')), false);
   } finally {
     guard.stop();
@@ -135,5 +154,3 @@ test('D-MGMT-023 ②：旧 journal（无 deduped 标记）物化时按同标题�
     await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
-
-

@@ -82,10 +82,8 @@ async function runGuard({ rebuildEnabled, auditFile } = {}) {
   handler(session, checkpointOf(built));
   session.surface.nodes = [...built.postSurface];
   handler(session, eventOf(built, 'compaction/end'));
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  await guard.flush().catch(() => {});
-  await new Promise((resolve) => setTimeout(resolve, 5));
-  await new Promise((resolve) => setImmediate(resolve));
+  const reportReady = await guard.waitForReport({ sessionId: session.id, timeoutMs: 10_000 });
+  assert.equal(reportReady.ok, true, 'cycle report must become ready');
   return {
     guard, audits, session, built, handler,
     cleanup: async () => {

@@ -8,6 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { CompressionGuard } from '../src/compress/runtime.js';
+import { ProtectionEvidenceStore } from '../src/compress/protection-evidence.js';
 import { buildProtectionItems } from '../src/compress/protection-memory.js';
 import { apply, inject, resolveConfig } from '../src/index.js';
 import { MemoryStore } from '../src/memory/store.js';
@@ -236,7 +237,7 @@ test('P3-1：commands 晚挂载时 /cg status 重试一次后注册成功', asyn
   }
 });
 
-test('1.1.2 废弃配置兼容：reinjection.maxFailures / protection.rebuild.enabled 仍被接受但无效果，旧配置可加载且零自动回注', async () => {
+test('1.1.2 废弃配置兼容：旧键仍接受且无行为效果，真实 profile 下新安全证据照常提交、零自动回注', async () => {
   // schema/归一化仍接受这两个旧键（不破坏既有 profile）；它们不再传给 guard、不影响行为。
   assert.equal(resolveConfig({}).reinjection.maxFailures, 3);
   assert.equal(resolveConfig({ reinjection: { maxFailures: 2 } }).reinjection.maxFailures, 2);
@@ -245,12 +246,17 @@ test('1.1.2 废弃配置兼容：reinjection.maxFailures / protection.rebuild.en
   assert.throws(() => resolveConfig({ reinjection: { maxFailures: 'x' } }), /maxFailures/);
 
   const rootDir = await tempDir();
+  const profileDir = await tempDir();
   const handlers = [];
   const disposers = [];
   const ctx = {
     tools: { register: () => {} },
     logger: { info: () => {}, warn: () => {} },
-    get: () => undefined,
+    get: (name) => name === 'profileContext'
+      ? { name: 't7-p2-profile', dir: profileDir, home: path.join(profileDir, 'home') }
+      : (name === 'sessionProjections'
+        ? { getProjections: () => ({ values: { subagent: null }, meta: {} }) }
+        : undefined),
     on: (event, handler) => { handlers.push({ event, handler }); return () => {}; },
     effect: (callback) => { disposers.push(callback()); },
   };
@@ -263,7 +269,12 @@ test('1.1.2 废弃配置兼容：reinjection.maxFailures / protection.rebuild.en
       reinjection: { maxFailures: 2 },
       protection: { rebuild: { enabled: false } },
     });
-    const handler = handlers.find((item) => item.event === 'session/event').handler;
+    // 真实宿主把 session/event 广播给所有订阅者；root guard 与摘要捕获各自订阅。
+    const sessionHandlers = handlers.filter((item) => item.event === 'session/event');
+    assert.equal(sessionHandlers.length, 2);
+    const handler = (session, event) => {
+      for (const item of [...sessionHandlers]) item.handler(session, event);
+    };
     const built = buildCompaction({ compactionId: 'cmp-cfg', before: healthyMessages(), summary: FIVE_SECTION_SUMMARY, start: 2, end: 11 });
     const bySeq = new Map(built.events.map((event) => [event.seq, event]));
     let appendCalls = 0;
@@ -289,13 +300,26 @@ test('1.1.2 废弃配置兼容：reinjection.maxFailures / protection.rebuild.en
       if (audit.some((entry) => entry.event === 'compaction-cost')) break;
     }
     assert.equal(appendCalls, 0, '废弃配置不得恢复回注/重建 append');
-    assert.ok(audit.some((entry) => entry.event === 'protection-write'), '保护写入照常（废弃键无停写效果）');
-    assert.ok(audit.some((entry) => entry.event === 'protection-materialized'), '保护物化照常');
+    const write = audit.find((entry) => entry.event === 'protection-write');
+    assert.ok(write?.source === 'protection-evidence' && write.phase === 'pre-summary',
+      '新安全证据写入照常（废弃键无停写效果）');
+    assert.ok(write.ids.length >= 1, '真实周期提交非空证据清单');
+    assert.equal(audit.some((entry) => entry.event === 'protection-materialized'), false, '旧普通库物化不再发生');
+    const stateDir = path.join(profileDir, 'home', 'context-governance');
+    const roots = (await fs.readdir(path.join(stateDir, 'protection-evidence'))).filter((name) => name.startsWith('t7-p2-profile-'));
+    assert.equal(roots.length, 1, '按 profile + rootId 落独立安全域，不在普通记忆根内');
+    const evidence = new ProtectionEvidenceStore({ rootDir: path.join(stateDir, 'protection-evidence', roots[0]) });
+    const committed = await evidence.coverageFor({ sessionId: session.id, compactionId: built.compactionId });
+    assert.equal(committed.ok, true);
+    assert.deepEqual(committed.coverage.materializedIds, write.ids);
+    assert.equal(audit.some((entry) => entry.event === 'protection-write-failed'
+      || entry.event === 'protection-evidence-coverage-unavailable'), false, '配置兼容不得让新证据写/读失败');
     assert.equal(audit.some((entry) => /^reinjection/.test(entry.event)), false);
     assert.equal(audit.some((entry) => /^surface-rebuild/.test(entry.event)), false);
     assert.equal(audit.some((entry) => entry.event === 'protection-write-skipped'), false);
   } finally {
     for (const dispose of disposers) await dispose();
     await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
+    await fs.rm(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
   }
 });

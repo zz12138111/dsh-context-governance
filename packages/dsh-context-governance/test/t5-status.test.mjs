@@ -12,6 +12,7 @@ import {
 } from '../src/commands/cg-status.js';
 import { calculateLatencyStats, percentile } from '../src/metrics.js';
 import { MemoryStore } from '../src/memory/store.js';
+import { readEvidenceTree } from './protection-evidence-helpers.mjs';
 import {
   FIVE_SECTION_SUMMARY,
   buildCompaction,
@@ -224,7 +225,7 @@ test('审计 JSONL：同步追加；正文/令牌不落盘', async () => {
   }
 });
 
-test('T5：压缩周期中的敏感用户消息不进 audit/记忆标题', async () => {
+test('T5：压缩周期中的敏感用户消息不进 audit、普通记忆或安全证据文件', async () => {
   const root = await tempDir();
   const store = await MemoryStore.open({ rootDir: root, project: 'test-project' });
   try {
@@ -242,12 +243,29 @@ test('T5：压缩周期中的敏感用户消息不进 audit/记忆标题', async
       const auditText = await fs.readFile(path.join(root, 'audit.jsonl'), 'utf8');
       assert.equal(auditText.includes('hunter2'), false);
       assert.equal(auditText.includes('ghp_'), false);
-      const latest = store.allEntries().find((entry) => entry.title.includes('用户消息'));
-      assert.ok(latest);
-      assert.match(latest.title, /敏感内容已省略/);
-      assert.equal(latest.title.includes('hunter2'), false);
+      // R-03：不再自动生成带脱敏标题的普通保护条。更强的不变量：普通库根本无新增；
+      // 安全域只落 kind/ID 元数据，不落原文、标题或派生的脱敏标题。
+      assert.equal(store.allEntries().length, 0, '敏感用户消息不得生成旧普通保护条（含脱敏标题）');
+      const files = await readEvidenceTree(path.join(root, 'protection-evidence'));
+      const evidenceFiles = files.filter((item) => item.file.includes('/cycles/'));
+      assert.equal(evidenceFiles.length, 1, '本周期只有一份已提交安全证据');
+      for (const item of files) {
+        const text = item.bytes.toString('utf8');
+        assert.equal(text.includes('hunter2'), false, `安全域 ${item.file} 不得存敏感原文`);
+        assert.equal(text.includes('ghp_'), false, `安全域 ${item.file} 不得存令牌`);
+        assert.equal(text.includes('最后一条'), false, `安全域 ${item.file} 不得存用户原文/标题`);
+      }
+      const envelope = JSON.parse(evidenceFiles[0].bytes.toString('utf8'));
+      assert.deepEqual(Object.keys(envelope.payload).sort(), [
+        'committedAt', 'compactionId', 'entries', 'expiresAt', 'retiredAt', 'sessionId', 'state',
+      ]);
+      for (const entry of envelope.payload.entries) assert.deepEqual(Object.keys(entry).sort(), ['id', 'kind']);
+      const reportText = JSON.stringify(guard.status.lastReport);
+      assert.equal(reportText.includes('hunter2'), false, '报告不回落正文/脱敏标题');
+      assert.equal(reportText.includes('ghp_'), false, '报告不回落令牌');
       const status = guard.status;
       assert.equal(status.writeLatency.count, 1);
+      assert.equal(reportText.includes('psev_'), true, '报告只带不透明安全证据 ID 供审计');
       assert.ok(Number.isFinite(status.writeLatency.p50Ms));
       assert.ok(Number.isFinite(status.writeLatency.p95Ms));
     } finally {

@@ -1,14 +1,17 @@
 /**
  * 压缩观测 + 保护固化循环（1.1.2 起压缩路径零自动回注：只写记忆，不向会话补任何消息；既有新会话首步 memoryHeader 不在本循环内）。
  *
- * 时序（宿主真实约束）：
- *   compaction/start  → 只读快照 → **同步**写保护 journal（唯一摘要生成前窗口）
+ * 时序（宿主真实约束；R-03）：
+ *   early preProtect → 专用安全证据域先落暂存清单，失败则不调用 compactNow
+ *   compaction/start → 只读快照；以 sourceCommandId 核对的早压草稿转正，或从快照新提交
+ *                     本周期安全证据（不写普通/旧保护记忆）
  *   compaction/summary→ 校准摘要可读性/覆盖判断素材
  *   user/message      → 记录 checkpoint seq
- *   compaction/end    → 收尾 microtask：保护核对 + audit + 发布本周期报告就绪
+ *   compaction/end    → flush 等待提交完成，重新从盘读取本周期 coverage，再由原
+ *                       verifyProtection 判三项；audit + 发布本周期报告就绪
  *
- * 1.1.2 取消压缩后的 gov 自动回注（既有新会话首步 memoryHeader 保留，不属压缩回注）：不再构造任何 gov 消息、不调用 session.append，
- * 不保留替代注入通道；受保护条目照常写进记忆，模型可按需用 mem_* 主动查询（G3：materialized pass 不表上下文无损）。
+ * 1.1.2 起压缩后的 gov 零自动回注；R-03 起压缩也不再自动新增普通/旧保护条。专用安全证据
+ * 只承载 coverage，不属于任何记忆面（G3：pass 不表上下文无损）。
  *
  * 永不：替换 provider、抛错给宿主、写消息正文到记忆/审计。
  */
@@ -20,6 +23,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { AuditLog } from '../audit.js';
 import { appendDiagnosticLine } from '../diagnostics.js';
 import { SCOPE_SKIP, resolveScope } from '../scope.js';
+import { classifyLegacyRuntimeSubagent } from '../subagent-identity.js';
 import { calculateLatencyStats } from '../metrics.js';
 import {
   DEFAULT_MATRIX,
@@ -29,8 +33,13 @@ import {
   runSelfCheck,
   withInference,
 } from './adapters.js';
-import { buildProtectionItems } from './protection-memory.js';
 import { snapshotProtection, sourceKindOf, summaryTextOf, verifyProtection, shadowedSeqsOf, collectDelegatedSelfHealRules } from './protection.js';
+import {
+  ProtectionEvidenceStore,
+  protectionEvidenceDraftId,
+  protectionEvidenceKindsFromSnapshot,
+} from './protection-evidence.js';
+import { buildProtectionItems } from './protection-memory.js';
 import { selectMode } from './selection.js';
 
 const MAX_REPORTS = 20;
@@ -162,6 +171,7 @@ export class CompressionGuard {
   #selection;
   #store;
   #audit;
+  #protectionEvidence;
   #rootAudit;
   #pending = new Map();
   /** P3：early 预写 journal（按 session），start 到达前不删；超时只标 unknown。 */
@@ -216,6 +226,8 @@ export class CompressionGuard {
   #projectName = '';
   #degradedReasons = [];
   #materializing = new Set();
+  /** R-03：已发起但未落定的安全证据写入；flush/end 必须先等它。 */
+  #evidencePrewrites = new Set();
   #writeDurations = [];
   #readOnly = false;
   #readOnlyReason = null;
@@ -225,6 +237,9 @@ export class CompressionGuard {
   #onlyProject = false;
   /** 1.0 #1：会话归域判定（由 index 注入 resolveScope；缺省用根边界兜底）。 */
   #scopeResolver = null;
+  /** A：官方子代理三态判定（clear/subagent/unknown）。生产 index 必须注入。 */
+  #classifySubagent = null;
+  #stopped = false;
   #captureTitle = true;
   #scopeWarned = new Set();
   #stats = {
@@ -275,7 +290,37 @@ export class CompressionGuard {
     this.#rootId = typeof options.rootId === 'string' ? options.rootId : '';
     this.#onlyProject = options.onlyProject !== false && this.#projectRoot !== '';
     this.#scopeResolver = typeof options.resolveScope === 'function' ? options.resolveScope : null;
+    this.#classifySubagent = typeof options.classifySubagent === 'function' ? options.classifySubagent : null;
     this.#captureTitle = options.captureTitle !== false;
+    // R-03：独立保护安全域；不写、不读普通 MemoryStore 的保护条。index 显式给自有持久根；
+    // 单独构造 runtime（旧测试/嵌入）没有根就不落安全证据，coverage 保持 fail-closed。
+    const evidenceRootSpecified = Object.hasOwn(options, 'protectionEvidenceRoot')
+      || Object.hasOwn(options, 'protectionEvidence');
+    const explicitEvidenceRoot = typeof options.protectionEvidenceRoot === 'string'
+      && options.protectionEvidenceRoot.trim() !== ''
+      ? options.protectionEvidenceRoot
+      : null;
+    // index 为每个持久身份+根显式传独立安全域。直接构造的嵌入方/旧测试若未显式传
+    // （undefined，不是 null），沿用其专用 store.rootDir 派生子目录，绝不写 topics/保护条。
+    // 显式 null 表示禁止写入（index 身份不可用时 fail-closed，不落回记忆根）。
+    const evidenceRoot = explicitEvidenceRoot
+      ?? (!evidenceRootSpecified && typeof this.#store?.rootDir === 'string' && this.#store.rootDir !== ''
+        ? path.join(this.#store.rootDir, 'protection-evidence')
+        : null);
+    this.#protectionEvidence = options.protectionEvidence?.rootDir
+      ? options.protectionEvidence
+      : (evidenceRoot !== null
+        ? new ProtectionEvidenceStore({
+          rootDir: evidenceRoot,
+          // 沿实际运行中的 MemoryStore.memoryPolicy.proposedTtlDays（即 memory.proposedTtlDays，
+          // 0=不自动过期），不能把 1/30 天配置压成固定 7 天。直接构造/store 缺 getter 时取默认 7。
+          ttlDays: this.#store?.memoryPolicy?.proposedTtlDays ?? 7,
+          ...(typeof options.protectionEvidenceFs === 'object' && options.protectionEvidenceFs !== null
+            ? { fs: options.protectionEvidenceFs }
+            : {}),
+          logger: this.#logger,
+        })
+        : null);
     // C36 裁定 3：每压缩 cycle 首事件解析策略并写 policy-resolved。
     this.#resolvePolicy = typeof options.resolvePolicy === 'function' ? options.resolvePolicy : null;
     this.#readOnly = this.#store?.status?.readOnlyReason !== null && this.#store?.status?.readOnlyReason !== undefined;
@@ -443,6 +488,7 @@ export class CompressionGuard {
    */
   start(options = {}) {
     if (this.#started) return this;
+    this.#stopped = false;
     this.#tryInjectTokenMeter();
     if (options?.subscribe === false) {
       this.#started = typeof this.#ctx?.on === 'function';
@@ -468,8 +514,30 @@ export class CompressionGuard {
     return this.#handle(session, event);
   }
 
+  /**
+   * A：证据资格只看官方身份。显式注入或宿主官方服务上的三态分类；
+   * 无法确认时返回 unknown（不得当作 clear）。只有直接构造、无宿主服务的旧
+   * 嵌入夹具按同一官方信号（header/projection/自有事件）做兼容分类。
+   */
+  async #identityOf(session) {
+    if (this.#classifySubagent !== null) {
+      try {
+        const result = await this.#classifySubagent(session);
+        return result === 'clear' || result === 'subagent' || result === 'unknown' ? result : 'unknown';
+      } catch {
+        return 'unknown';
+      }
+    }
+    try {
+      return await classifyLegacyRuntimeSubagent(session, this.#ctx);
+    } catch {
+      return 'unknown';
+    }
+  }
+
   /** 停止订阅（插件卸载时调用）。 */
   stop() {
+    this.#stopped = true;
     try {
       this.#unsubscribe?.();
     } catch {
@@ -491,6 +559,13 @@ export class CompressionGuard {
       /* meter 注入清理失败不阻断卸载 */
     }
     this.#meterFiber = null;
+    // stop 后不再有本 guard 的报告可等。让仅等待报告的 waiter 以既有 timeout 形状结束，
+    // 不留下 60s 定时器；报告保持 null，迟到的成功报告不得由已停止的调用改写结论。
+    for (const waiter of [...this.#reportWaiters]) {
+      try {
+        waiter.cancel?.();
+      } catch { /* 单个停止失败不能阻断 stop */ }
+    }
     // M1.2：还没等到 after usage 的成本行，用 null + none 显式落盘，不静默丢。
     this.#flushPendingCosts();
     // T2′：未等到替换/未归属周期的 prune，按 unknown + outside 落盘。
@@ -501,7 +576,7 @@ export class CompressionGuard {
       this.#stats.abandonedCycles += 1;
       this.#auditEvent('cycle-abandoned', {
         sessionId: pendingState.sessionId,
-        compactionId: pendingId,
+        compactionId: pendingState.compactionId ?? pendingId,
         reason: 'observer-disposed-without-end',
       });
     }
@@ -537,79 +612,114 @@ export class CompressionGuard {
     if (this.#readOnly) await this.#refreshReadOnly();
     if (this.#readOnly) return { ok: false, reason: 'read-only' };
     if (this.#store.status?.writable !== true) return { ok: false, reason: 'read-only' };
-
-    const cycleKey = `early-${randomUUID()}`;
     const scope = this.#scopeOf(session);
+    if (scope.governed !== true) return { ok: false, reason: 'scope-unmanaged' };
+    const identity = await this.#identityOf(session);
+    if (identity === 'unknown') return { ok: false, reason: 'subagent-identity-unknown' };
+    const subagent = identity === 'subagent';
     let snapshot;
     try {
       snapshot = snapshotProtection(session);
     } catch (error) {
       return { ok: false, reason: 'snapshot-failed', errorCode: error?.code ?? null };
     }
-    const built = buildProtectionItems(snapshot, {
-      sessionId,
-      compactionId: cycleKey,
-      cycleKey,
-      manual: false,
-      captureTitle: this.#captureTitle,
-    });
-    if (built.items.length === 0) return { ok: false, reason: 'empty-snapshot' };
+    // 不透明 provisional 键；正常主会话先持久化安全草稿，实际 compactionId 到 start 才转正。
+    const cycleKey = protectionEvidenceDraftId();
+    const kinds = protectionEvidenceKindsFromSnapshot(snapshot);
+    if (subagent) {
+      // 既有治理资格：纳管子会话原本就能提前压缩。子会话不落持久证据，故这里的门禁是
+      // 非持久的内存早压上下文（旧资格只看本次 snapshot 是否会产生保护项，不要求落盘）。
+      const built = buildProtectionItems(snapshot, {
+        sessionId, compactionId: null, cycleKey: null, manual: false, captureTitle: this.#captureTitle,
+      });
+      if (built.items.length === 0) return { ok: false, reason: 'empty-snapshot' };
+      const ephemeral = {
+        cycleKey, sessionId, snapshot, entries: [], kinds, evidence: false, ephemeral: true, subagent: true,
+        accepted: false, unknown: false, materialized: false, timer: null,
+      };
+      this.#earlyPending.set(sessionId, ephemeral);
+      this.#auditEvent('protection-write-skipped', {
+        sessionId, cycle: cycleKey, phase: 'early-prewrite', reason: 'subagent-not-persisted',
+        source: 'protection-evidence',
+      });
+      return {
+        ok: true, cycleKey, entries: [], snapshot, kinds, meta: kinds.map((kind) => ({ kind })),
+        ephemeral: true, persisted: false,
+      };
+    }
+    if (kinds.length === 0) return { ok: false, reason: 'empty-snapshot' };
+    if (this.#protectionEvidence === null) return { ok: false, reason: 'evidence-unavailable' };
+    this.#pruneEvidence();
 
     const writeStartedAt = Date.now();
-    let entries;
+    let reserved;
     try {
-      entries = this.#store.protectSync({
-        cycleKey,
-        compactionId: null,
-        sessionId,
-        items: built.items.map((item, index) => ({
-          ...item,
-          ...(typeof built.meta[index]?.kind === 'string' ? { protectionKind: built.meta[index].kind } : {}),
-        })),
-      });
+      reserved = await this.#protectionEvidence.reserveDraft({ sessionId, draftId: cycleKey, kinds });
     } catch (error) {
-      const code = error?.code ?? 'PROTECTION_WRITE';
-      if (['EACCES', 'EPERM', 'EROFS', 'ENOSPC', 'EBUSY'].includes(code) || error?.name === 'MemoryReadOnlyError') {
-        this.#setReadOnly(`write-failed:${code}`, String(error?.message ?? error));
-      }
+      reserved = { ok: false, code: 'EVIDENCE_WRITE_FAILED' };
+    }
+    if (reserved.ok !== true || reserved.committed !== true) {
+      const code = reserved.errno ?? reserved.code ?? 'EVIDENCE_WRITE_FAILED';
+      this.#stats.protectionWriteFailures += 1;
+      this.#auditEvent('protection-write-failed', {
+        sessionId,
+        cycle: cycleKey,
+        phase: 'early-prewrite',
+        source: 'protection-evidence',
+        code,
+        reason: String(reserved.code ?? 'evidence-write-failed').slice(0, 300),
+      });
+      this.#logger?.warn?.(`[context-governance] protection evidence early write failed: ${String(reserved.code ?? 'unknown')}`);
       return { ok: false, reason: 'protection-prewrite-failed', errorCode: code };
     }
-    if (entries.length === 0) return { ok: false, reason: 'empty-snapshot' };
+    const entries = reserved.entries;
     const durationMs = Date.now() - writeStartedAt;
-    // D-MGMT-023：ids 只记“会落盘”的条；同标题重复条单独记 dedupedIds（不落盘，仅留 journal/覆盖映射）。
-    const admittedEntries = entries.filter((entry) => entry.deduped !== true);
-    const dedupedEntries = entries.filter((entry) => entry.deduped === true);
     const auditOk = this.#auditEvent('protection-write', {
       sessionId,
       cycle: cycleKey,
       phase: 'early-prewrite',
+      source: 'protection-evidence',
       manual: false,
-      count: admittedEntries.length,
+      count: entries.length,
       durationMs,
-      ids: admittedEntries.map((entry) => entry.id),
-      dedupedIds: dedupedEntries.map((entry) => entry.id),
-      kinds: built.meta.map((item) => item.kind),
+      ids: entries.map((entry) => entry.id),
+      kinds: entries.map((entry) => entry.kind),
     });
     if (!auditOk) {
-      try { await this.#store.discardProtection(cycleKey); } catch { /* ignore */ }
+      let retired = false;
+      try {
+        const result = await this.#protectionEvidence.retire({ sessionId, compactionId: cycleKey });
+        retired = result?.ok === true && result?.retired === true;
+        if (!retired) this.#auditEvent('protection-evidence-retire-failed', {
+          sessionId, cycle: cycleKey, phase: 'early-audit-unwritable', source: 'protection-evidence',
+          code: String(result?.code ?? 'RETIRE_FAILED').slice(0, 80),
+        });
+      } catch {
+        this.#auditEvent('protection-evidence-retire-failed', {
+          sessionId, cycle: cycleKey, phase: 'early-audit-unwritable', source: 'protection-evidence', code: 'RETIRE_FAILED',
+        });
+      }
       return { ok: false, reason: 'audit-unwritable' };
     }
     this.#stats.protectionWrites += 1;
     this.#stats.lastProtectionWriteMs = durationMs;
+    this.#writeDurations.push(durationMs);
+    if (this.#writeDurations.length > 200) this.#writeDurations.shift();
     const state = {
       cycleKey,
       sessionId,
       snapshot,
       entries,
-      meta: built.meta,
-      subagent: scope.isSubagent === true,
+      kinds,
+      evidence: true,
+      subagent,
       accepted: false,
       unknown: false,
       materialized: false,
       timer: null,
     };
     this.#earlyPending.set(sessionId, state);
-    return { ok: true, cycleKey, entries, snapshot, meta: built.meta };
+    return { ok: true, cycleKey, entries, snapshot, kinds, meta: kinds.map((kind) => ({ kind })) };
   }
 
   /** compactNow accepted 后启动 startWaitMs；超时只标 unknown，journal 保留。 */
@@ -648,17 +758,32 @@ export class CompressionGuard {
     if (state.timer !== null) clearTimeout(state.timer);
     state.timer = null;
     this.#earlyPending.delete(state.sessionId);
+    let retired = null;
     try {
-      await this.#store?.discardProtection?.(cycleKey);
+      if (state.ephemeral === true) { /* 非持久早压上下文：无磁盘记录可退役 */ } else if (state.evidence === true) retired = await this.#protectionEvidence?.retire({ sessionId: state.sessionId, compactionId: cycleKey });
+      else await this.#store?.discardProtection?.(cycleKey);
     } catch (error) {
-      this.#logger?.warn?.(`[context-governance] early journal discard failed: ${String(error?.message ?? error)}`);
+      this.#logger?.warn?.(`[context-governance] early evidence discard failed: ${String(error?.code ?? error?.message ?? error)}`);
     }
-    this.#auditEvent('protection-write-skipped', {
+    const auditOk = this.#auditEvent('protection-write-skipped', {
       sessionId: state.sessionId,
       cycle: cycleKey,
       phase: 'early-rejected',
+      ...(state.evidence === true ? { source: 'protection-evidence' } : {}),
       reason: String(reason ?? 'early-not-accepted').slice(0, 120),
     });
+    if (state.evidence === true && retired?.ok !== true) {
+      this.#auditEvent('protection-evidence-retire-failed', {
+        sessionId: state.sessionId, cycle: cycleKey, phase: 'early-rejected', source: 'protection-evidence',
+        code: String(retired?.code ?? 'RETIRE_FAILED').slice(0, 80),
+      });
+    }
+    if (!auditOk) {
+      this.#auditEvent('protection-evidence-retire-failed', {
+        sessionId: state.sessionId, cycle: cycleKey, phase: 'early-rejected-audit-unwritable',
+        source: 'protection-evidence', code: 'AUDIT_UNWRITABLE',
+      });
+    }
     return true;
   }
 
@@ -675,11 +800,31 @@ export class CompressionGuard {
   }
 
   /** 关联 start/summary/end：取走该会话的预写 journal 并留审计；只归档/物化，不重写。 */
-  #takeEarlyForSession(session, phase) {
+  #takeEarlyForSession(session, phase, sourceCommandId = null) {
     const sessionId = this.#sessionKey(session);
     if (sessionId === null) return null;
     const state = this.#earlyPending.get(sessionId);
     if (state === undefined) return null;
+    if (state.ephemeral === true) {
+      if (phase !== 'start' || typeof sourceCommandId !== 'string' || sourceCommandId !== state.cycleKey) {
+        return this.#retireUnboundEarly(state, phase, state.accepted === true ? 'source-mismatch' : 'not-accepted');
+      }
+      this.#earlyPending.delete(sessionId);
+      this.#clearEarlyTimer(state);
+      this.#auditEvent('early-start-reused', {
+        sessionId, cycle: state.cycleKey, phase, protection: 'non-persistent', late: state.unknown === true,
+        accepted: state.accepted === true,
+      });
+      return state;
+    }
+    if (phase !== 'start' || state.evidence !== true) return this.#retireUnboundEarly(state, phase, 'no-bound-start');
+    // 早压预写只有在真实 start 明确回显本次草稿键时可绑定。唯一键只是关联 nonce，
+    // 不是授权凭据；授权仍须绑定后重新落盘的实际 identity 被 verify 读回。
+    if (typeof sourceCommandId !== 'string' || sourceCommandId !== state.cycleKey) {
+      // accepted 由 early-wiring 在 compactNow 返回后才标记，而真实 host 的 start 在
+      // compactNow 内同步触发。不能用 accepted 拦截已回显本次草稿键的真实 start。
+      return this.#retireUnboundEarly(state, phase, state.accepted === true ? 'source-mismatch' : 'not-accepted');
+    }
     this.#earlyPending.delete(sessionId);
     this.#clearEarlyTimer(state);
     state.materialized = false;
@@ -694,16 +839,56 @@ export class CompressionGuard {
     return state;
   }
 
+  #retireUnboundEarly(state, phase, why) {
+    this.#earlyPending.delete(state.sessionId);
+    this.#clearEarlyTimer(state);
+    this.#stats.earlyArchived += 1;
+    if (state.ephemeral === true) {
+      // 非持久早压上下文只有内存态，不退役/创建安全域墓碑，也不能授 coverage。
+      this.#auditEvent('early-start-missing', {
+        sessionId: state.sessionId, cycle: state.cycleKey, phase, protection: 'unknown',
+        materialized: false, accepted: state.accepted === true, reason: why,
+        source: 'protection-evidence', persisted: false,
+      });
+      return null;
+    }
+    const retiring = Promise.resolve(this.#protectionEvidence?.retire({
+      sessionId: state.sessionId, compactionId: state.cycleKey,
+    })).then((retired) => {
+      if (retired?.ok !== true) this.#auditEvent('protection-evidence-retire-failed', {
+        sessionId: state.sessionId, cycle: state.cycleKey, phase: 'early-start-unbound',
+        source: 'protection-evidence', code: String(retired?.code ?? 'RETIRE_FAILED').slice(0, 80),
+      });
+    }).catch(() => this.#auditEvent('protection-evidence-retire-failed', {
+      sessionId: state.sessionId, cycle: state.cycleKey, phase: 'early-start-unbound',
+      source: 'protection-evidence', code: 'RETIRE_FAILED',
+    })).finally(() => this.#evidencePrewrites.delete(retiring));
+    this.#evidencePrewrites.add(retiring);
+    this.#auditEvent('early-start-missing', {
+      sessionId: state.sessionId, cycle: state.cycleKey, phase, protection: 'unknown',
+      materialized: false, accepted: state.accepted === true, reason: why,
+      source: 'protection-evidence',
+    });
+    return null;
+  }
+
   async #archiveAllEarly(reason) {
     const states = [...this.#earlyPending.values()];
     this.#earlyPending.clear();
     await Promise.all(states.map(async (state) => {
       this.#clearEarlyTimer(state);
-      let archived = { ok: false, reason: 'no-store' };
-      try {
-        archived = await this.#store?.archiveProtection?.(state.cycleKey, { reason }) ?? archived;
-      } catch (error) {
-        archived = { ok: false, reason: String(error?.message ?? error).slice(0, 200) };
+      if (state.ephemeral !== true) {
+        try {
+          const retired = await this.#protectionEvidence?.retire({ sessionId: state.sessionId, compactionId: state.cycleKey });
+          if (retired?.ok !== true) {
+            this.#auditEvent('protection-evidence-retire-failed', {
+              sessionId: state.sessionId, cycle: state.cycleKey, phase: 'terminal',
+              source: 'protection-evidence', code: String(retired?.code ?? 'RETIRE_FAILED').slice(0, 80),
+            });
+          }
+        } catch (error) {
+          this.#logger?.warn?.(`[context-governance] early evidence archive failed: ${String(error?.code ?? error?.message ?? error)}`);
+        }
       }
       this.#stats.earlyArchived += 1;
       this.#auditEvent('early-start-missing', {
@@ -713,13 +898,9 @@ export class CompressionGuard {
         protection: 'unknown',
         materialized: false,
         accepted: state.accepted === true,
-        reason: archived.ok === true ? String(reason) : `archive-failed:${archived.reason ?? 'unknown'}`,
+        reason: String(reason),
+        source: 'protection-evidence',
       });
-      if (archived.ok !== true) {
-        this.#logger?.warn?.(
-          `[context-governance] early journal archive failed (${state.cycleKey}): ${archived.reason ?? 'unknown'}`,
-        );
-      }
     }));
   }
 
@@ -814,6 +995,7 @@ export class CompressionGuard {
       const id = report.compactionId;
       if (id === null || id === undefined || String(id) === '') return null;
       if (previousCompactionId !== null && previousCompactionId !== undefined
+        && (sessionId === null || sessionId === undefined || report.sessionId === sessionId)
         && String(id) === String(previousCompactionId)) return null;
       return String(id);
     };
@@ -824,7 +1006,7 @@ export class CompressionGuard {
       if (id === null) return false;
       if (sessionId !== null && sessionId !== undefined && report.sessionId !== sessionId) return false;
       if (cycleKey !== null && cycleKey !== undefined && report.cycle !== cycleKey) return false;
-      return this.#readyReports.has(id);
+      return this.#readyReports.has(this.#cycleKeyOf(report.sessionId ?? null, id));
     };
     let sawCandidate = false;
     for (let index = this.#reports.length - 1; index >= 0; index -= 1) {
@@ -856,6 +1038,7 @@ export class CompressionGuard {
         }
         if (isCandidate(report)) sawCandidate = true;
       };
+      waiter.cancel = () => finish(null, 'timeout');
       this.#reportWaiters.add(waiter);
       timer = setTimeout(() => finish(null, sawCandidate ? 'mismatch' : 'timeout'), limit);
     });
@@ -1666,6 +1849,15 @@ export class CompressionGuard {
     return typeof id === 'string' && id !== '' ? id : null;
   }
 
+  /** 周期唯一键必须含完整会话身份：不同分支可合法复用同一字面 compactionId。 */
+  #cycleKeyOf(sessionId, compactionId) {
+    return `${sessionId ?? ''}\u0000${String(compactionId)}`;
+  }
+
+  #cycleKey(session, compactionId) {
+    return this.#cycleKeyOf(this.#sessionKey(session), compactionId);
+  }
+
   #pruneSessionKey(session) {
     return this.#sessionKey(session) ?? 'unknown';
   }
@@ -1991,13 +2183,14 @@ export class CompressionGuard {
       startedAt: state?.snapshot?.capturedAt ?? null,
       lateSnapshot: state?.lateSnapshot === true,
       protectionWrite: state?.protectionWrite ?? 'not-attempted',
-      protectedEntries: Array.isArray(state?.entries) ? state.entries.map((entry) => entry.id) : [],
+      // 兼容旧报告字段名：这里只回显本周期已提交安全证据 ID，不是可经 mem_* 查询的记忆条。
+      protectedEntries: Array.isArray(state?.evidenceIds) ? [...state.evidenceIds] : [],
     };
     this.#reports.push(enriched);
     if (this.#reports.length > MAX_REPORTS) {
       const dropped = this.#reports.shift();
       if (dropped?.compactionId !== null && dropped?.compactionId !== undefined) {
-        this.#readyReports.delete(dropped.compactionId);
+        this.#readyReports.delete(this.#cycleKeyOf(dropped.sessionId ?? null, dropped.compactionId));
       }
     }
     if (enriched.protection === 'failed') {
@@ -2043,7 +2236,76 @@ export class CompressionGuard {
     );
   }
 
+  /** R-03：安全证据写入失败的统一可见路径。摘要已完成后写失败不抛错；仅牺牲 coverage。 */
+  #evidenceWriteFailed(state, id, result, phase) {
+    if (state.reported === true) return;
+    state.evidence = null;
+    state.evidenceIds = [];
+    state.evidenceKinds = [];
+    state.protectionWrite = 'failed';
+    state.evidenceWriteFailed = true;
+    state.protectionUnavailable = true;
+    state.protectionUnavailableReason = `evidence-write-failed:${String(result?.code ?? result?.errno ?? 'unknown').slice(0, 80)}`;
+    this.#stats.protectionWriteFailures += 1;
+    this.#auditEvent('protection-write-failed', {
+      sessionId: state.sessionId ?? null,
+      compactionId: id,
+      phase,
+      source: 'protection-evidence',
+      code: String(result?.errno ?? result?.code ?? 'EVIDENCE_WRITE_FAILED').slice(0, 80),
+      reason: String(result?.code ?? 'evidence-write-failed').slice(0, 300),
+    });
+    this.#degradeProtection('protection-evidence-write-failed');
+    this.#logger?.warn?.(
+      `[context-governance] protection evidence write failed (compactionId=${id}, phase=${phase}): ` +
+      `${String(result?.code ?? result?.errno ?? 'unknown').slice(0, 160)}; coverage unavailable`,
+    );
+  }
+
+  /** 仅清过期/自身临时垃圾，best effort；失败不授权，也不改变已有结论。 */
+  #pruneEvidence() {
+    if (this.#protectionEvidence === null) return;
+    const pending = Promise.resolve(this.#protectionEvidence.prune()).then((result) => {
+      if (result?.ok === false) {
+        this.#auditEvent('protection-evidence-prune-failed', {
+          source: 'protection-evidence', code: String(result.code ?? 'PRUNE_FAILED').slice(0, 80),
+        });
+      }
+    }).catch(() => {
+      this.#auditEvent('protection-evidence-prune-failed', { source: 'protection-evidence', code: 'PRUNE_FAILED' });
+    }).finally(() => this.#evidencePrewrites.delete(pending));
+    this.#evidencePrewrites.add(pending);
+  }
+
   #protectBeforeSummary(session, state, id) {
+    const gate = this.#identityOf(session).then((identity) => {
+      if (state.reported === true || this.#stopped) return;
+      // 周期已 abort/被新 start 替换而未正常 end 时，异步身份结果不得再授予旧周期。
+      if (state.finalized !== true && this.#pending.get(this.#cycleKey(session, id)) !== state) return;
+      state.subagent = identity === 'subagent';
+      state.protectionIdentity = identity;
+      if (identity === 'unknown') {
+        state.protectionWrite = 'identity-unknown';
+        state.entries = [];
+        state.evidenceIds = [];
+        state.evidenceKinds = [];
+        state.protectionMeta = protectionEvidenceKindsFromSnapshot(state.snapshot).map((kind) => ({ kind }));
+        this.#auditEvent('protection-write-skipped', {
+          sessionId: state.sessionId ?? null, compactionId: id, phase: 'identity-unknown',
+          reason: 'subagent-identity-unknown', source: 'protection-evidence',
+        });
+        return;
+      }
+      this.#protectBeforeSummaryResolved(session, state, id);
+    }).catch(() => {
+      state.protectionWrite = 'identity-unknown';
+    }).finally(() => {
+      this.#evidencePrewrites.delete(gate);
+    });
+    this.#evidencePrewrites.add(gate);
+  }
+
+  #protectBeforeSummaryResolved(session, state, id) {
     if (this.#store === null) {
       state.protectionWrite = 'disabled';
       return;
@@ -2051,8 +2313,11 @@ export class CompressionGuard {
     const storeReason = this.#store?.status?.readOnlyReason ?? null;
     if (storeReason !== null && !this.#readOnly) this.#setReadOnly(storeReason);
     if (this.#readOnly) {
-      // T6 只读降级：不写记忆、不写 per-root 审计；压缩照常走完，不产生任何自动回注。
+      // T6 只读降级：不写安全证据、不写 per-root 审计；压缩照常走完，coverage fail-closed。
       state.protectionWrite = 'read-only';
+      state.evidence = null;
+      state.evidenceIds = [];
+      state.evidenceKinds = [];
       state.entries = [];
       state.protectionUnavailable = true;
       state.protectionUnavailableReason = this.#readOnlyReason ?? 'read-only';
@@ -2060,87 +2325,114 @@ export class CompressionGuard {
       this.#markHostNativeUnprotected(state, id);
       return;
     }
-    try {
-      const built = buildProtectionItems(state.snapshot, {
-        sessionId: state.sessionId ?? 'unknown',
-        compactionId: id,
-        cycleKey: id,
-        manual: state.manual === true,
-        captureTitle: this.#captureTitle,
+    // 子会话不落持久安全证据（也不落旧 journal/普通条）；仍按原时点 snapshot/summary 做完整
+    // verifyProtection，不能用“无新证”强行改掉摘要自身原本的 pass/fail，也不发写失败告警。
+    if (state.subagent === true) {
+      state.protectionWrite = 'subagent-not-persisted';
+      state.entries = [];
+      state.evidenceIds = [];
+      state.evidenceKinds = [];
+      state.protectionMeta = protectionEvidenceKindsFromSnapshot(state.snapshot).map((kind) => ({ kind }));
+      this.#auditEvent('protection-write-skipped', {
+        sessionId: state.sessionId ?? null, compactionId: id, phase: 'subagent-cycle', reason: 'subagent-not-persisted',
+        source: 'protection-evidence',
       });
-      state.protectionMeta = built.meta;
-      if (built.items.length === 0) {
-        state.protectionWrite = 'empty';
-        state.entries = [];
+      return;
+    }
+    if (this.#protectionEvidence === null) {
+      state.protectionWrite = 'evidence-unavailable';
+      state.protectionUnavailable = true;
+      state.protectionUnavailableReason = 'evidence-root-unavailable';
+      this.#auditEvent('protection-write-failed', {
+        sessionId: state.sessionId ?? null,
+        compactionId: id,
+        phase: 'pre-summary',
+        source: 'protection-evidence',
+        code: 'EVIDENCE_ROOT_UNAVAILABLE',
+        reason: 'no dedicated protection evidence root configured; coverage unavailable',
+      });
+      this.#degradeProtection('protection-evidence-unavailable');
+      this.#logger?.warn?.(`[context-governance] protection evidence root unavailable (compactionId=${id}); coverage withheld`);
+      return;
+    }
+    state.entries = [];
+    state.evidenceIds = [];
+    state.evidenceKinds = [];
+    const kinds = protectionEvidenceKindsFromSnapshot(state.snapshot);
+    state.protectionMeta = kinds.map((kind) => ({ kind }));
+    if (kinds.length === 0) {
+      state.protectionWrite = 'empty';
+      return;
+    }
+    const sessionId = state.sessionId;
+    if (typeof sessionId !== 'string' || sessionId === '') {
+      state.protectionWrite = 'failed';
+      state.protectionUnavailable = true;
+      state.protectionUnavailableReason = 'evidence-no-session';
+      this.#auditEvent('protection-write-failed', {
+        compactionId: id, phase: 'pre-summary', source: 'protection-evidence', code: 'EVIDENCE_NO_SESSION',
+      });
+      this.#degradeProtection('protection-evidence-no-session');
+      return;
+    }
+    this.#pruneEvidence();
+    const writeStartedAt = Date.now();
+    // 本周期提交的是同一份 kinds 清单；若文件只留旧的部分 kinds（损坏/半写/人为删），
+    // 不能用“已 OK 的清单”补齐成授权。先资格读，缺任何 kind 就写失败关闭；同一身份
+    // 已有完整清单则 commit 幂等返回，不更换 ID。
+    const pending = (async () => {
+      const prior = await this.#protectionEvidence.coverageFor({ sessionId, compactionId: id });
+      if (prior.ok === true) {
+        const have = new Set(prior.coverage.entries.map((entry) => entry.kind));
+        if (have.size !== kinds.length || !kinds.every((kind) => have.has(kind))) {
+          return { ok: false, code: 'EVIDENCE_KINDS_MISMATCH' };
+        }
+      } else if (prior.code !== 'NOT_FOUND') {
+        return { ok: false, code: prior.code };
+      }
+      return this.#protectionEvidence.commitChecklist({ sessionId, compactionId: id, kinds });
+    })().then((result) => {
+      if (state.reported === true) return;
+      if (result.ok !== true || result.materialized !== true) {
+        this.#evidenceWriteFailed(state, id, result, 'pre-summary');
         return;
       }
-      const writeStartedAt = Date.now();
-      const entries = this.#store.protectSync({
-        cycleKey: id,
-        compactionId: id,
-        sessionId: state.sessionId,
-        items: built.items.map((item, index) => ({
-          ...item,
-          ...(typeof built.meta[index]?.kind === 'string' ? { protectionKind: built.meta[index].kind } : {}),
-        })),
-      });
-      const durationMs = Date.now() - writeStartedAt;
+      const durationMs = Math.max(0, Date.now() - writeStartedAt);
       state.protectionWriteMs = durationMs;
       this.#writeDurations.push(durationMs);
       if (this.#writeDurations.length > 200) this.#writeDurations.shift();
-      state.entries = entries;
+      state.evidence = result;
+      state.evidenceIds = [...result.materializedIds];
+      state.evidenceKinds = result.entries.map((entry) => entry.kind);
       state.protectionWrite = 'ok';
       state.protectionCycleKey = id;
       this.#stats.protectionWrites += 1;
       this.#stats.lastProtectionWriteMs = durationMs;
-      const admittedEntries = entries.filter((entry) => entry.deduped !== true);
-      const dedupedEntries = entries.filter((entry) => entry.deduped === true);
-    // D-MGMT-023：ids 只记“会落盘”的条；dedupedIds 是同标题重复条（不落盘，仅留 journal/覆盖映射）。
-      state.protectionWriteIds = admittedEntries.map((entry) => entry.id);
-      state.protectionDedupedIds = dedupedEntries.map((entry) => entry.id);
       this.#auditEvent('protection-write', {
-        sessionId: state.sessionId,
+        sessionId,
         compactionId: id,
         manual: state.manual === true,
-        count: admittedEntries.length,
+        count: result.entries.length,
         durationMs,
-        ids: state.protectionWriteIds,
-        dedupedIds: state.protectionDedupedIds,
-        kinds: built.meta.map((item) => item.kind),
+        ids: result.materializedIds,
+        kinds: state.evidenceKinds,
+        phase: 'pre-summary',
+        source: 'protection-evidence',
       });
-      // 落盘 journal 已完成；并入主题文件是异步的，不阻塞 start。
-      queueMicrotask(() => this.#materializeProtection(id, state));
-    } catch (error) {
-      state.entries = [];
-      state.protectionWrite = 'failed';
-      this.#stats.protectionWriteFailures += 1;
-      const code = error?.code ?? 'PROTECTION_WRITE';
-      this.#auditEvent('protection-write-failed', {
-        sessionId: state.sessionId,
-        compactionId: id,
-        code,
-        reason: String(error?.message ?? error).slice(0, 300),
-      });
-      this.#logger?.warn?.(`[context-governance] protection write failed: ${String(error?.message ?? error)}`);
-      if (['EACCES', 'EPERM', 'EROFS', 'ENOSPC', 'EBUSY'].includes(code) || error?.name === 'MemoryReadOnlyError') {
-        // 写不进去 ≠ 压缩失败：转只读，本周期继续，下周期不再尝试写。
-        state.protectionUnavailable = true;
-        state.protectionUnavailableReason = `write-failed:${code}`;
-        this.#setReadOnly(`write-failed:${code}`, String(error?.message ?? error));
-        this.#markHostNativeUnprotected(state, id);
-      } else if (error?.name === 'ExternalModificationError' || error?.code === 'EXTERNAL_MODIFICATION') {
-        state.protectionUnavailable = true;
-        state.protectionUnavailableReason = 'external-change';
-        this.#setReadOnly('external-change', String(error?.message ?? error));
-        this.#markHostNativeUnprotected(state, id);
-      } else {
-        this.#degradeProtection('protection-write-failed');
-      }
-    }
+    }).catch((error) => {
+      this.#evidenceWriteFailed(state, id, { errno: error?.code, code: 'EVIDENCE_COMMIT_FAILED' }, 'pre-summary');
+    }).finally(() => {
+      this.#evidencePrewrites.delete(pending);
+    });
+    this.#evidencePrewrites.add(pending);
   }
 
   /** 等待所有异步物化结束（测试/卸载用）。 */
   async flush() {
+    while (this.#evidencePrewrites.size > 0) {
+      await Promise.allSettled([...this.#evidencePrewrites]);
+    }
+    if (this.#protectionEvidence !== null) await this.#protectionEvidence.flush();
     while (this.#materializing.size > 0) {
       await Promise.allSettled([...this.#materializing]);
     }
@@ -2158,73 +2450,10 @@ export class CompressionGuard {
     this.#selection = next;
   }
 
-  #materializeProtection(cycleKey, state) {
-    if (this.#store === null) return;
-    if (state?.subagent === true) {
-      // P3 G8：子会话保护 journal 只作本周期观测/不物化，不并入持久 topics/MEMORY.md（1.1.2 起无回注）。
-      this.#auditEvent('protection-materialize-skipped', {
-        compactionId: cycleKey,
-        reason: 'subagent',
-      });
-      return;
-    }
-    const promise = Promise.resolve(this.#store.materializeProtection(cycleKey))
-      .then((result) => {
-        if (state !== undefined) state.protectionMaterialized = result;
-        // D-MGMT-023：moved 只数真正落盘的条；dedupedIds 单列，供“ids 与落盘逐条对账”。
-        // 兜底：early 等通道的 state 可能没带 protectionWriteIds（审核 N3 必补项），
-        // 统一从 state.entries 派生（排除 deduped），保证 requested 永不为“假的 0”。
-        let expectedIds = Array.isArray(state?.protectionWriteIds)
-          ? state.protectionWriteIds
-          : null;
-        if (expectedIds === null) {
-          const pool = Array.isArray(state?.entries) ? state.entries : [];
-          expectedIds = pool.filter((entry) => entry?.deduped !== true).map((entry) => entry.id);
-        }
-        const writtenIds = Array.isArray(result?.ids) ? result.ids : [];
-        const moved = result?.moved ?? writtenIds.length;
-        this.#auditEvent('protection-materialized', {
-          compactionId: cycleKey,
-          moved,
-          requested: expectedIds.length,
-          dedupedIds: Array.isArray(result?.dedupedIds) ? result.dedupedIds : [],
-        });
-        const written = new Set(writtenIds);
-        const missingIds = expectedIds.filter((id) => !written.has(id));
-        if (missingIds.length > 0) {
-          // 记录里有、落盘没有：必须显式报警（审核 N3 fail 判据：moved 与落盘差 ≥1 且无审计）。
-          this.#auditEvent('protection-entry-missing', {
-            compactionId: cycleKey,
-            requested: expectedIds.length,
-            moved,
-            missing: missingIds.length,
-            missingIds,
-          });
-          this.#logger?.warn?.(
-            `[context-governance] ${missingIds.length} protection pointer(s) not materialized ` +
-            `(cycle=${cycleKey}): ${missingIds.join(',')}`,
-          );
-        }
-      })
-      .catch((error) => {
-        this.#stats.materializeFailures += 1;
-        this.#auditEvent('protection-materialize-failed', {
-          compactionId: cycleKey,
-          reason: String(error?.message ?? error).slice(0, 300),
-        });
-        this.#logger?.warn?.(`[context-governance] protection journal materialize failed: ${String(error?.message ?? error)}`);
-        this.#degradeProtection('protection-materialize-failed');
-      })
-      .finally(() => {
-        this.#materializing.delete(promise);
-      });
-    this.#materializing.add(promise);
-  }
-
   /** 1.1.2：本周期报告完整后发布就绪；不再依赖任何回注 microtask。 */
   #publishReportReady(state) {
     if (state?.report === null || state?.report === undefined || state.report.compactionId == null) return;
-    this.#readyReports.add(state.report.compactionId);
+    this.#readyReports.add(this.#cycleKeyOf(state.report.sessionId ?? null, state.report.compactionId));
     this.#notifyReportWaiters(state.report);
     // S1.3：同一个就绪点再通知迟到回填监听（等窗已超时的 early 靠这里补账）。
     this.#notifyReportReady(state.report);
@@ -2362,14 +2591,15 @@ export class CompressionGuard {
               }));
             }
           }
-          if (this.#completedCycles.has(id)) {
+          const cycleKey = this.#cycleKey(session, id);
+          if (this.#completedCycles.has(cycleKey)) {
             this.#auditEvent('duplicate-cycle-start', {
               sessionId: session?.id ?? null,
               compactionId: id,
             });
             return;
           }
-          if (this.#pending.has(id)) {
+          if (this.#pending.has(cycleKey)) {
             this.#auditEvent('duplicate-cycle-start', {
               sessionId: session?.id ?? null,
               compactionId: id,
@@ -2380,25 +2610,25 @@ export class CompressionGuard {
           const sessionId = session?.id ?? null;
           if (sessionId !== null) {
             for (const [pendingId, pendingState] of [...this.#pending]) {
-              if (pendingId === id || pendingState.sessionId !== sessionId) continue;
+              if (pendingId === cycleKey || pendingState.sessionId !== sessionId) continue;
               this.#pending.delete(pendingId);
               this.#stats.interruptedCycles += 1;
               this.#auditEvent('cycle-interrupted', {
                 sessionId,
-                compactionId: pendingId,
+                compactionId: pendingState.compactionId ?? pendingId,
                 reason: 'new-cycle-start-without-end',
               });
               this.#logger?.warn?.(
-                `[context-governance] compaction cycle ${pendingId} interrupted by ${id} ` +
+                `[context-governance] compaction cycle ${pendingState.compactionId ?? pendingId} interrupted by ${id} ` +
                 '(no compaction/end observed); its protection journal was already written',
               );
             }
           }
-          const early = this.#takeEarlyForSession(session, 'start');
+          const early = this.#takeEarlyForSession(session, 'start', event.data?.sourceCommandId ?? null);
           const state = {
             compactionId: id,
             sessionId: session?.id ?? null,
-            subagent: scope.isSubagent === true,
+            subagent: early === null ? null : (early.ephemeral === true || early.subagent === true),
             snapshot: early === null ? snapshotProtection(session) : early.snapshot,
             startSeq: event.seq ?? null,
             manual: event.data?.sourceCommandId != null,
@@ -2407,17 +2637,20 @@ export class CompressionGuard {
             summaryReadable: null,
             checkpointSeq: null,
             lateSnapshot: false,
-            entries: early === null ? [] : early.entries,
-            protectionMeta: early === null ? [] : early.meta,
-            protectionWrite: early === null ? 'not-attempted' : 'early-prewrite',
-            protectionCycleKey: early === null ? null : early.cycleKey,            report: null,
+            entries: [],
+            protectionMeta: [],
+            evidenceIds: [],
+            evidenceKinds: [],
+            protectionWrite: 'not-attempted',
+            protectionCycleKey: null,
+            report: null,
             prunes: [],
             cost: this.#newCost(event.data?.sourceCommandId != null ? 'manual' : 'auto', session),
           };
-          this.#pending.set(id, state);
+          this.#pending.set(cycleKey, state);
           // C36③ + 裁定 3：每个压缩 cycle 首次解析写一条 policy-resolved（带 source/at）。
-          if (this.#resolvePolicy !== null && !this.#policyResolvedSeen.has(id)) {
-            this.#policyResolvedSeen.add(id);
+          if (this.#resolvePolicy !== null && !this.#policyResolvedSeen.has(cycleKey)) {
+            this.#policyResolvedSeen.add(cycleKey);
             if (this.#policyResolvedSeen.size > 500) {
               const first = this.#policyResolvedSeen.values().next().value;
               if (first !== undefined) this.#policyResolvedSeen.delete(first);
@@ -2439,51 +2672,69 @@ export class CompressionGuard {
           this.#attachPrunesToState(state, session);
           if (early === null) {
             this.#protectBeforeSummary(session, state, id);
+          } else if (early.ephemeral === true) {
+            // 纳管子会话的早压：复用同一时点快照走原 verifyProtection，但不落任何持久证据。
+            state.protectionWrite = 'subagent-not-persisted';
+            state.evidenceKinds = [...early.kinds];
+            // 仅用于 early-wiring 对上本次报告（关联 nonce）；不是持久证据，也不授 coverage。
+            state.protectionCycleKey = early.cycleKey;
+            early.bound = true;
           } else {
-            // 预写 journal 已存在；start 只关联 compactionId，不重新快照/重写。
-            state.protectionWrite = 'early-prewrite';
-            queueMicrotask(() => this.#materializeProtection(early.cycleKey, state));
+            // 本次 start 已按 sourceCommandId 核对过早压草稿；转正前不授 coverage。
+            state.protectionWrite = 'pending';
+            state.evidenceKinds = [...early.kinds];
+            state.protectionCycleKey = early.cycleKey;
+            state.subagent = false;
+            early.bound = true;
+            const pending = this.#protectionEvidence.bindDraft({
+                sessionId: state.sessionId ?? '',
+                draftId: early.cycleKey,
+                compactionId: id,
+                kinds: early.kinds,
+              }).then((result) => {
+                if (state.reported === true) return;
+                if (result.ok !== true || result.bound !== true) {
+                  this.#evidenceWriteFailed(state, id, result, 'bind');
+                  return;
+                }
+                state.protectionWrite = 'ok';
+                state.evidenceIds = result.materializedIds;
+                state.evidenceKinds = result.entries.map((entry) => entry.kind);
+                state.evidenceWrittenAt = Date.now();
+                state.protectionCycleKey = early.cycleKey;
+                this.#auditEvent('protection-write', {
+                  sessionId: state.sessionId,
+                  compactionId: id,
+                  cycle: early.cycleKey,
+                  manual: state.manual === true,
+                  count: result.entries.length,
+                  ids: result.materializedIds,
+                  kinds: state.evidenceKinds,
+                  phase: 'early-bind',
+                  source: 'protection-evidence',
+                });
+              }).catch((error) => {
+                this.#evidenceWriteFailed(state, id, { errno: error?.code, code: 'EVIDENCE_BIND_FAILED' }, 'bind');
+              }).finally(() => {
+                this.#evidencePrewrites.delete(pending);
+              });
+            this.#evidencePrewrites.add(pending);
           }
           return;
         }
         case 'compaction/summary': {
           if (id === null) return;
           this.#stats.summaries += 1;
-          const isSubagent = this.#scopeOf(session).isSubagent === true;
-          let state = this.#pending.get(id);
+          let state = this.#pending.get(this.#cycleKey(session, id));
           let early = null;
           if (state === undefined) {
             early = this.#takeEarlyForSession(session, 'summary');
-            if (early !== null) {
-              // start 事件缺口，但预写 journal 还在：按预写内容接续，不重新快照。
-              state = {
+            // start 事件缺口即真绑定窗口已过。#takeEarlyForSession 已退役未关联草稿；
+            // 不能凭 summary 的随机 cycle 号或旧预写授予，只保留迟到观测/报告。
+            state = {
                 compactionId: id,
                 sessionId: session?.id ?? null,
-                subagent: isSubagent,
-                snapshot: early.snapshot,
-                startSeq: null,
-                manual: null,
-                summaryEvent: null,
-                summaryText: '',
-                summaryReadable: null,
-                checkpointSeq: null,
-                lateSnapshot: false,
-                entries: early.entries,
-                protectionMeta: early.meta,
-                protectionWrite: 'early-prewrite',
-                protectionCycleKey: early.cycleKey,
-                // D-MGMT-023：early 通道也要参与 ids 与落盘对账。
-                protectionWriteIds: early.entries.filter((entry) => entry.deduped !== true).map((entry) => entry.id),
-                protectionDedupedIds: early.entries.filter((entry) => entry.deduped === true).map((entry) => entry.id),                report: null,
-                prunes: [],
-                cost: this.#newCost(event.data?.sourceCommandId != null ? 'manual' : 'auto', session),
-              };
-            } else {
-              // 插件在压缩事务中途才挂上：来不及在摘要前固化，只能记审计。
-              state = {
-                compactionId: id,
-                sessionId: session?.id ?? null,
-                subagent: isSubagent,
+                subagent: null,
                 snapshot: snapshotProtection(session),
                 startSeq: null,
                 manual: null,
@@ -2495,23 +2746,22 @@ export class CompressionGuard {
                 entries: [],
                 protectionMeta: [],
                 protectionWrite: 'late-start',
-                protectionCycleKey: null,                report: null,
+                protectionCycleKey: null,
+                evidenceIds: [],
+                evidenceKinds: [],
+                report: null,
                 prunes: [],
                 cost: this.#newCost(event.data?.sourceCommandId != null ? 'manual' : 'auto', session),
               };
-            }
-            this.#pending.set(id, state);
+            this.#pending.set(this.#cycleKey(session, id), state);
             this.#attachPrunesToState(state, session);
-            if (early !== null) {
-              queueMicrotask(() => this.#materializeProtection(early.cycleKey, state));
-            } else {
-              this.#stats.lateSnapshots += 1;
-              this.#auditEvent('protection-write-skipped', {
-                sessionId: state.sessionId,
-                compactionId: id,
-                reason: 'compaction-start-not-observed',
-              });
-            }
+            this.#stats.lateSnapshots += 1;
+            this.#auditEvent('protection-write-skipped', {
+              sessionId: state.sessionId,
+              compactionId: id,
+              reason: 'compaction-start-not-observed',
+              source: 'protection-evidence',
+            });
           }
           state.summaryEvent = event;
           const text = summaryTextOf(event);
@@ -2563,7 +2813,7 @@ export class CompressionGuard {
           this.#matchPendingHeal(session, event);
           if (sourceKindOf(event) !== 'compact-checkpoint') return;
           const compactionId = event?.data?.source?.compactionId ?? null;
-          const state = compactionId === null ? undefined : this.#pending.get(compactionId);
+          const state = compactionId === null ? undefined : this.#pending.get(this.#cycleKey(session, compactionId));
           if (state !== undefined) state.checkpointSeq = event.seq ?? null;
           return;
         }
@@ -2575,21 +2825,22 @@ export class CompressionGuard {
           const hostError = typeof event?.data?.error === 'string' ? event.data.error.trim() : '';
           if (hostError !== '') {
             this.#stats.aborted += 1;
-            this.#pending.delete(id);
+            const abortedState = this.#pending.get(this.#cycleKey(session, id));
+            this.#pending.delete(this.#cycleKey(session, id));
             const abortedEarly = this.#takeEarlyForSession(session, 'aborted');
-            if (abortedEarly !== null) {
-              this.#stats.earlyArchived += 1;
-              const cycleKey = abortedEarly.cycleKey;
-              queueMicrotask(() => {
-                try {
-                  const archived = this.#store?.archiveProtection?.(cycleKey, { reason: 'host-compaction-error' });
-                  if (archived !== null && archived !== undefined && typeof archived.catch === 'function') {
-                    archived.catch(() => {});
-                  }
-                } catch {
-                  /* 归档失败不影响主流程 */
-                }
-              });
+            if (abortedState?.protectionWrite === 'ok' || abortedState?.protectionWrite === 'pending') {
+              const retiring = Promise.resolve(this.#protectionEvidence?.retire({
+                sessionId: abortedState.sessionId, compactionId: id,
+              })).then((retired) => {
+                if (retired?.ok !== true) this.#auditEvent('protection-evidence-retire-failed', {
+                  sessionId: abortedState.sessionId, compactionId: id, phase: 'host-compaction-error',
+                  source: 'protection-evidence', code: String(retired?.code ?? 'RETIRE_FAILED').slice(0, 80),
+                });
+              }).catch(() => this.#auditEvent('protection-evidence-retire-failed', {
+                sessionId: abortedState.sessionId, compactionId: id, phase: 'host-compaction-error',
+                source: 'protection-evidence', code: 'RETIRE_FAILED',
+              })).finally(() => this.#evidencePrewrites.delete(retiring));
+              this.#evidencePrewrites.add(retiring);
             }
             this.#record({
               compactionId: id,
@@ -2609,38 +2860,36 @@ export class CompressionGuard {
             return;
           }
           this.#stats.ends += 1;
-          const isSubagent = this.#scopeOf(session).isSubagent === true;
-          let state = this.#pending.get(id);
+          let state = this.#pending.get(this.#cycleKey(session, id));
           let early = null;
           if (state === undefined) {
             early = this.#takeEarlyForSession(session, 'end');
             if (early !== null) {
-          // start/summary 都缺口，但预写 journal 还在：至少完成物化/报告/成本落点。
+              // 预写已退役（不能补授）；仍按迟到挂载做一次无覆盖的安全校验与披露。
               state = {
                 compactionId: id,
                 sessionId: session?.id ?? null,
-                subagent: isSubagent,
-                snapshot: early.snapshot,
+                subagent: null,
+                snapshot: snapshotProtection(session),
                 startSeq: null,
                 manual: event.data?.sourceCommandId != null,
                 summaryEvent: null,
                 summaryText: '',
                 summaryReadable: null,
                 checkpointSeq: null,
-                lateSnapshot: false,
-                entries: early.entries,
-                protectionMeta: early.meta,
-                protectionWrite: 'early-prewrite',
-                protectionCycleKey: early.cycleKey,
-                // D-MGMT-023：early 通道也要参与 ids 与落盘对账。
-                protectionWriteIds: early.entries.filter((entry) => entry.deduped !== true).map((entry) => entry.id),
-                protectionDedupedIds: early.entries.filter((entry) => entry.deduped === true).map((entry) => entry.id),                report: null,
+                lateSnapshot: true,
+                entries: [],
+                protectionMeta: [],
+                evidenceIds: [],
+                evidenceKinds: [],
+                protectionWrite: 'late-start',
+                protectionCycleKey: null,
+                report: null,
                 prunes: [],
                 cost: this.#newCost(event.data?.sourceCommandId != null ? 'manual' : 'auto', session),
               };
-              this.#pending.set(id, state);
+              this.#pending.set(this.#cycleKey(session, id), state);
               this.#attachPrunesToState(state, session);
-              queueMicrotask(() => this.#materializeProtection(early.cycleKey, state));
             }
           }
           if (state === undefined) {
@@ -2660,7 +2909,7 @@ export class CompressionGuard {
           }
           if (state.finalized === true) return;
           state.finalized = true;
-          this.#pending.delete(id);
+          this.#pending.delete(this.#cycleKey(session, id));
           // 宿主在 compaction/end 发布期仍会拒绝同步 session.append；1.1.2 已无任何自动回注/重建 append，
           // 校验与报告就绪仍在 end 发布后的首个 microtask 收尾（不阻塞宿主发布）。
           queueMicrotask(async () => {
@@ -2687,49 +2936,53 @@ export class CompressionGuard {
           // 依赖本周期保护物化已完成；等异步物化落定再 verify（不改 verifyProtection/protectionCoverage 判据）。
           await this.flush();
           const postSurfaceNodes = Array.isArray(session?.surface?.nodes) ? [...session.surface.nodes] : null;
-          const coverageEntriesForReport = (Array.isArray(state.entries) ? state.entries : [])
-            .map((entry, index) => ({
-              id: entry?.id,
-              deduped: entry?.deduped === true,
-              kind: state.protectionMeta?.[index]?.kind ?? null,
-            }))
-            .filter((entry) => typeof entry.id === 'string' && entry.kind !== null);
-          const materializedIdsForReport = Array.isArray(state.protectionMaterialized?.ids)
-            ? [...state.protectionMaterialized.ids]
-            : [];
-          // G2：本周期新保护条被 D-MGMT-023 同标题去重时，它的内容已由既有等价条目保存；
-          // 仅当该既有条目仍在根记忆库、非 expired/deduped 时，把既有条目的 id 作为本周期覆盖证据
-          // （protection.js 的 coverage 判据/逻辑不改）。无既有目标/已过期仍不授予覆盖，宁 fail 不放过。
-          const dedupedIntoMap = state.protectionMaterialized?.dedupedInto;
-          if (dedupedIntoMap !== null && typeof dedupedIntoMap === 'object' && !Array.isArray(dedupedIntoMap)) {
-            for (const [dedupedId, targetId] of Object.entries(dedupedIntoMap)) {
-              if (typeof targetId !== 'string' || targetId === '') continue;
-              const index = Array.isArray(state.entries) ? state.entries.findIndex((entry) => entry?.id === dedupedId) : -1;
-              if (index < 0) continue;
-              const kind = state.protectionMeta?.[index]?.kind ?? null;
-              if (kind === null) continue;
-              // G2 资格收紧（复测）：只能认已物化 #entries（非 pending journal）、writer=rule 的保护条目，
-              // 状态只接受 active/proposed（排除 superseded/expired），且 target 自身 protectionKind 必须与新条目同 kind。
-              const target = this.#store?.getMaterialized?.(targetId);
-              if (target === null || target === undefined) continue;
-              if (target.writer !== 'rule') continue;
-              if (target.status !== 'active' && target.status !== 'proposed') continue;
-              if (target.deduped === true) continue;
-              if (typeof target.protectionKind !== 'string' || target.protectionKind !== kind) continue;
-              coverageEntriesForReport.push({ id: targetId, deduped: false, kind });
-              materializedIdsForReport.push(targetId);
+          // R-03：coverage 只从本周期实际 identity 的持久已提交证据读取。不认内存 IDs、
+          // 不回落旧保护条/普通记忆/摘要、不借其它周期，也不自行重判三项谓词。
+          let coverageRead = null;
+          if (state.protectionWrite === 'ok' && this.#protectionEvidence !== null
+            && typeof state.sessionId === 'string' && state.sessionId !== '' && state.subagent !== true) {
+            try {
+              coverageRead = await this.#protectionEvidence.coverageFor({
+                sessionId: state.sessionId, compactionId: id,
+              });
+            } catch {
+              coverageRead = { ok: false, code: 'COVERAGE_READ_FAILED' };
+            }
+            if (coverageRead.ok !== true) {
+              // 写成功不等于读验时仍获授权：过期/退役/损坏/读失败后，report 的当前保护
+              // 回显不得继续留着先前的三枚 ID（历史写入事实仍由 protection-write 审计保留）。
+              state.evidenceIds = [];
+              state.evidenceKinds = [];
+              state.protectionUnavailable = true;
+              state.protectionUnavailableReason = `evidence-coverage-unavailable:${String(coverageRead.code ?? 'READ_FAILED').slice(0, 60)}`;
+              this.#degradeProtection('protection-evidence-coverage-unavailable');
+              this.#auditEvent('protection-evidence-coverage-unavailable', {
+                sessionId: state.sessionId, compactionId: id, source: 'protection-evidence',
+                code: String(coverageRead.code ?? 'READ_FAILED').slice(0, 80),
+                reason: 'committed evidence could not be read or validated; coverage withheld',
+              });
+              this.#logger?.warn?.(
+                `[context-governance] protection evidence coverage unavailable (compactionId=${id}): ` +
+                `${String(coverageRead.code ?? 'READ_FAILED').slice(0, 80)}; failing closed`,
+              );
             }
           }
+          const coverageEntriesForReport = coverageRead?.ok === true && Array.isArray(coverageRead.coverage?.entries)
+            ? coverageRead.coverage.entries.map((entry) => ({
+              id: entry.id, kind: entry.kind, deduped: entry.deduped === true, source: 'protection-evidence',
+            }))
+            : [];
+          const materializedIdsForReport = coverageRead?.ok === true && Array.isArray(coverageRead.coverage?.materializedIds)
+            ? [...coverageRead.coverage.materializedIds]
+            : [];
           const report = verifyProtection({
             snapshot: state.snapshot,
             summaryEvent: state.summaryEvent,
             checkpointSeq: state.checkpointSeq,
             postSurfaceNodes,
-            // C34 作废后的遗留假 fail：摘要不是唯一凭据——已 materialize 的保护条目同类别算覆盖。
+            // R-03：同一原谓词消费已校验的专用安全证据，不叫 materialized 记忆。
             protectionCoverage: {
               entries: coverageEntriesForReport,
-              // 审核收紧：只有 materialize 结果**显式给出 ids** 才授予覆盖；
-              // `protectionMaterialized` 缺失/未跑 → 一律不授予（宁 fail 不放过，真丢不能被吞）。
               materializedIds: materializedIdsForReport,
             },
             adapterKind: this.#adapter.kind,
@@ -2737,6 +2990,7 @@ export class CompressionGuard {
             // 用户 A：指令/目录由宿主 pre-step 自愈，插件不重建、不计 rule-injection 失败。
             delegateRuleInjection: true,
           });
+          state.reported = true;
           state.report = this.#record(report, state);
           // C34 作废后的口径：摘要未覆盖但已由保护条目覆盖的类别 → 不判 unacceptable，
           // 但**保留一行可见审计**（不静默），便于回溯"哪类按现判据由 materialized 保护记录覆盖"（G3：不表上下文无损）。
@@ -2751,7 +3005,9 @@ export class CompressionGuard {
               count: coveredChecks.length,
               names: coveredChecks.map((item) => String(item.name)),
               ids: coveredChecks.map((item) => String(item.coveredByProtection)),
-              reason: 'summary-paraphrase',
+              reason: coverageEntriesForReport.some((entry) => entry.source === 'protection-evidence')
+                ? 'evidence-coverage'
+                : 'summary-paraphrase',
             });
           }
           // 保护校验中有“明确原因”的 skip（如 batch 只有关键字、没有数字比例）要留痕，便于回溯改判。
@@ -2788,7 +3044,7 @@ export class CompressionGuard {
               trigger: manual ? 'manual' : 'auto',
               ...(state.manual === null ? { reason: 'late-mount' } : {}),
               failures: [...new Set(immediateFailures.map((item) => item.name))],
-              entries: state.entries?.length ?? 0,
+              entries: state.evidenceIds?.length ?? 0,
               lossClass: immediateFailures.some((item) => item.lossClass === 'b-class-loss') ? 'b-class-loss' : 'user-rule-loss',
               disposition: 'unacceptable',
               dispositionRule: 'v1',
@@ -2796,8 +3052,9 @@ export class CompressionGuard {
             });
           }
           // pending 期间不计入“已保护/已通过”：报告显式标 pending，acceptedSeqs 为空。
-          this.#completedCycles.add(id);
-          this.#completedOrder.push(id);
+          const completedKey = this.#cycleKeyOf(state.sessionId ?? null, id);
+          this.#completedCycles.add(completedKey);
+          this.#completedOrder.push(completedKey);
           while (this.#completedOrder.length > 200) {
             this.#completedCycles.delete(this.#completedOrder.shift());
           }
@@ -2806,23 +3063,14 @@ export class CompressionGuard {
               ? new Date(event.time).toISOString()
               : this.#now().toISOString();
           }
-          if (state.subagent === true && state.protectionCycleKey !== null && state.protectionCycleKey !== undefined) {
-            const cycleKey = state.protectionCycleKey;
-            queueMicrotask(async () => {
-              try {
-                await this.#store?.discardProtection?.(cycleKey);
-                this.#auditEvent('protection-write-skipped', {
-                  sessionId: state.sessionId,
-                  compactionId: id,
-                  cycle: cycleKey,
-                  phase: 'subagent-cycle-end',
-                  reason: 'subagent-not-persisted',
-                });
-              } catch (error) {
-                this.#logger?.warn?.(
-                  `[context-governance] subagent protection discard failed: ${String(error?.message ?? error)}`,
-                );
-              }
+          if (state.subagent === true) {
+            // P3 G8：子会话从不落持久保护证据，无需物化或清理旧 journal。
+            this.#auditEvent('protection-write-skipped', {
+              sessionId: state.sessionId,
+              compactionId: id,
+              phase: 'subagent-cycle-end',
+              reason: 'subagent-not-persisted',
+              source: 'protection-evidence',
             });
           }
           // T8-2/M1.2：收尾 microtask 写成本记录（同一周期一条）。

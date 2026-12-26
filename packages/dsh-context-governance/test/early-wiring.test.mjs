@@ -601,3 +601,83 @@ test('S1.3 回填：stop() 退订，停后报告不再回填', async () => {
   guard.emit({ sessionId: 's1', cycle: RECONCILE_CYCLE, compactionId: 'after-stop', compaction: 'committed' });
   assert.equal(audit.entries.filter((entry) => entry.event === 'early-forced-reconciled').length, 0);
 });
+
+test('S1：stop 时仍在等报告 → 结束等待，不补写 early-forced，迟到报告也不能改写', async () => {
+  const guard = makeGuard({ lastReport: null });
+  guard.preProtect = async () => ({ ok: true, cycleKey: 'early-cycle-stop' });
+  let resolveReport;
+  guard.waitForReport = () => new Promise((resolve) => { resolveReport = resolve; });
+  const { ctx } = makeCtx({ engine: makeEngine() });
+  const audit = makeAudit();
+  const wiring = wireEarlyCompaction({
+    ctx, getGuard: () => guard, getPolicy: () => POLICY, audit, getArmed: () => true, now: () => 0,
+  });
+  const pending = wiring.check({ id: 's1' });
+  await new Promise((resolve) => setImmediate(resolve));
+  wiring.stop();
+  wiring.stop();
+  resolveReport({
+    ok: true, reason: 'none', waitedMs: 1,
+    report: { compactionId: 'too-late', sessionId: 's1', cycle: 'early-cycle-stop',
+      compaction: 'committed', protection: 'ok', failures: [] },
+  });
+  await pending;
+  assert.equal(audit.entries.some((entry) => entry.event === 'early-report-wait'), false,
+    'stop 取消不是正常的 timeout：不追加 early-report-wait 失败诊断');
+  assert.equal(audit.entries.some((entry) => entry.event === 'early-forced'
+    || entry.event === 'early-failed' || entry.event === 'early-aborted'), false);
+  assert.equal(audit.entries.some((entry) => entry.event === 'early-forced'), false,
+    'stop 后不接受迟到报告，不写 early-forced');
+  assert.equal(audit.entries.some((entry) => entry.event === 'early-forced-reconciled'), false);
+});
+
+test('S1：stop 发生在 preProtect/compactNow 期间 → 不调用压缩，元数据回调也不能进捕获', async () => {
+  let releasePreProtect;
+  const preProtectGate = new Promise((resolve) => { releasePreProtect = resolve; });
+  const guard = makeGuard();
+  guard.preProtect = async () => {
+    await preProtectGate;
+    return { ok: true, cycleKey: 'early-cycle-pre-stop' };
+  };
+  const { ctx } = makeCtx({});
+  const audit = makeAudit();
+  const seen = [];
+  const wiring = wireEarlyCompaction({
+    ctx, getGuard: () => guard, getPolicy: () => POLICY, audit, getArmed: () => true, now: () => 0,
+    onEarlyResult: (_session, metadata) => seen.push(metadata),
+  });
+  const pending = wiring.check({ id: 's1' });
+  await new Promise((resolve) => setImmediate(resolve));
+  wiring.stop();
+  releasePreProtect();
+  await pending;
+  assert.equal(audit.entries.some((entry) => entry.event === 'early-forced'), false);
+  assert.deepEqual(seen, [], '停止后的回调不交给捕获');
+});
+
+test('S1：stop 发生在 compactNow 等待期间 → 迟到完成元数据不交给捕获，不写 forced', async () => {
+  const guard = makeGuard();
+  guard.preProtect = async () => ({ ok: true, cycleKey: 'early-cycle-compact-stop' });
+  let finish;
+  const gate = new Promise((resolve) => { finish = resolve; });
+  const engine = {
+    async compactNow() {
+      await gate;
+      return { compactionId: 'late-K', startSeq: 1, summarySeq: 2, endSeq: 4, sourceCommandId: 'early-cycle-compact-stop' };
+    },
+  };
+  const { ctx } = makeCtx({ engine });
+  const audit = makeAudit();
+  const seen = [];
+  const wiring = wireEarlyCompaction({
+    ctx, getGuard: () => guard, getPolicy: () => POLICY, audit, getArmed: () => true, now: () => 0,
+    onEarlyResult: (_session, metadata) => seen.push(metadata),
+  });
+  const pending = wiring.check({ id: 's1' });
+  await new Promise((resolve) => setImmediate(resolve));
+  wiring.stop();
+  finish();
+  await pending;
+  assert.deepEqual(seen, [], '停止后即使宿主完成压缩，也不把元数据交给捕获');
+  assert.equal(audit.entries.some((entry) => entry.event === 'early-forced'), false);
+});

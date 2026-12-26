@@ -68,6 +68,7 @@ function engineFor(ctx, agent) {
  * @param {object} options.ctx 插件上下文（需要 `on`；服务用 `ctx.get`）
  * @param {() => object|null} options.getGuard 取 CompressionGuard
  * @param {(session?: object) => object|null} options.getPolicy 按会话取 policy.resolve() 结果
+ * @param {(session: object, metadata: object) => void} [options.onEarlyResult] 早压成功后的身份/序号元数据回调（可选）
  * @param {(session?: object) => boolean} [options.getArmed] 按会话取执行开关；默认恒 false
  * @param {object|null} [options.audit] AuditLog
  * @param {object|null} [options.logger]
@@ -90,6 +91,7 @@ export function wireEarlyCompaction(options = {}) {
     getAudit = null,
     logger = null,
     onDecision = null,
+    onEarlyResult = null,
     now = () => Date.now(),
     schedule = (fn, ms) => setTimeout(fn, ms),
     subscribe = true,
@@ -107,6 +109,7 @@ export function wireEarlyCompaction(options = {}) {
 
   const state = new Map();
   const timers = new Set();
+  let stopped = false;
   const armedNow = (session) => getArmed(session) === true;
   const guardNow = (session) => {
     try {
@@ -259,6 +262,7 @@ export function wireEarlyCompaction(options = {}) {
 
   async function check(session) {
     // armed=false：完全静默（不审计、不取服务）——接线 ≠ 触发。
+    if (stopped) return;
     if (!armedNow(session)) return;
     const policy = getPolicy(session);
     if (policy === null || policy === undefined) return;
@@ -371,6 +375,7 @@ export function wireEarlyCompaction(options = {}) {
       } catch (error) {
         preProtect = { ok: false, reason: 'protection-prewrite-failed', error: String(error?.message ?? error) };
       }
+      if (stopped) return;
       if (preProtect?.ok !== true) {
         auditForSession?.append?.('early-skipped', {
           sessionId,
@@ -396,16 +401,31 @@ export function wireEarlyCompaction(options = {}) {
     const result = await compactor.attempt({
       agent,
       signal: new AbortController().signal,
-      sourceCommandId: 'early-auto',
+      // 本次 early 草稿的唯一关联；宿主把它回显在 start/summary/end，不当作身份凭证。
+      sourceCommandId: preProtect?.ok === true && typeof preProtect.cycleKey === 'string'
+        ? preProtect.cycleKey
+        : 'early-auto',
       // idle 是 turn/end 后的假设，不是测量；靠宿主 busy 拒绝兜底（G2-B），失败映射 early-aborted。
       turnEnded: true,
       agentIdle: true,
+      // 摘要捕获（可选）：仅接收 compactNow 成功返回的身份/序号元数据，不参与判定/冷却/返回值。
+      ...(typeof onEarlyResult === 'function'
+        ? {
+          onResult: (metadata) => {
+            try {
+              if (!stopped) onEarlyResult(session, metadata);
+            } catch { /* 捕获观察失败不得影响提前压结果 */ }
+          },
+        }
+        : {}),
     });
+    if (stopped) return;
     if (result.accepted === true && preProtect?.ok === true) {
       guard.markEarlyAccepted?.(preProtect.cycleKey);
     } else if (result.accepted !== true && preProtect?.ok === true) {
       await guard.discardEarlyProtection?.(preProtect.cycleKey, result.reason ?? 'not-accepted');
     }
+    if (stopped) return;
     const cycleKey = preProtect?.ok === true && typeof preProtect.cycleKey === 'string'
       ? preProtect.cycleKey
       : null;
@@ -424,6 +444,7 @@ export function wireEarlyCompaction(options = {}) {
             cycleKey,
             timeoutMs: reportWaitMs,
           });
+          if (stopped) return;
           // S1.1：新形状 { ok, reason, report, waitedMs }；旧 guard/桩仍可能返回裸报告或 null。
           if (awaited !== null && typeof awaited === 'object' && typeof awaited.ok === 'boolean' && 'report' in awaited) {
             // 审核 S1.1-⑥：ok:false 时一律不取 report（以 ok 为准，避免半成品报告被当成命中）。
@@ -458,7 +479,7 @@ export function wireEarlyCompaction(options = {}) {
       && report.compactionId !== null
       && report.compactionId !== undefined
       && String(report.compactionId) !== ''
-      && report.compactionId !== prevReport?.compactionId
+      && (report.sessionId !== prevReport?.sessionId || report.compactionId !== prevReport?.compactionId)
       && sessionMatches
       && cycleMatches
       ? report
@@ -532,6 +553,7 @@ export function wireEarlyCompaction(options = {}) {
     check,
     getLast: () => lastDecision,
     stop() {
+      stopped = true;
       for (const timer of timers) clearTimeout(timer);
       timers.clear();
       // S1.3（1.0.1）：退订报告监听；剩余未回填条目先落盘再清内存（跨重启靠这里）。
