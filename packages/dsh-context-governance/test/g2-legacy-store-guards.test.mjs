@@ -1,7 +1,13 @@
 /**
- * 1.1.2 G2 复测收紧：deduped 保护条只能由「已物化 #entries 中、同 kind、writer=rule、active/proposed、非 expired/superseded/deduped」
- * 的有效既有保护条覆盖；pending journal / superseded / expired / 普通 writer:user 同标题条不得获 coverage。
- * 说明：按 G3 口径，这里 pass/loss 只是现行保护判据的读数，不表示上下文无损。
+ * REQ-20261225-01 R-03 适配：从已冻结的 1.1.2 G2 旧文件保留的旧 MemoryStore 兼容/护栏回归。
+ *
+ * 原 g2-deduped-coverage-1.1.2.test.mjs 混合了两类断言：
+ *   1) 旧 MemoryStore 的 sidecar / 负向台账 / pending / 水位 / 物化幂等 / 归档护栏（本文件保留）；
+ *   2) 旧 runtime「同标题第二周期 dedupe 借第一周期 MEM-ID 作 coverage」的读数（R-03 不再要求）。
+ * 本文件只留第 1 类：旧条由 protectSync/materializeProtection 等旧 store 公开 API 直接造种子与验证，
+ * 不靠 runtime 自动写旧 MEM、不改写旧条、不弱化哨兵。第 2 类改由 R3 新域测试
+ * （尤其 r3-evidence-successor.test.mjs）以本周期 psev 证据重新落地；原文件全文见基线 84ec834… 历史。
+ * 按 G3：这里的 pass/loss 等旧读数只表旧存储护栏，不表上下文无损。
  */
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
@@ -9,33 +15,11 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
 
-import { CompressionGuard } from '../src/compress/runtime.js';
 import { snapshotProtection } from '../src/compress/protection.js';
 import { buildProtectionItems } from '../src/compress/protection-memory.js';
 import { MemoryStore } from '../src/memory/store.js';
 import { FIVE_SECTION_SUMMARY, buildCompaction, healthyMessages, skillCatalog } from './compress-helpers.mjs';
 import { tempDir } from './helpers.mjs';
-
-const eventOf = (built, type) => built.events.find((item) => item.type === type);
-const checkpointOf = (built) => built.events.find(
-  (item) => item.type === 'user/message' && item.data.source?.kind === 'compact-checkpoint',
-);
-
-function liveSession(built, id = 'session-g2') {
-  const bySeq = new Map(built.events.map((item) => [item.seq, item]));
-  return {
-    id,
-    appended: [],
-    surface: { nodes: [...built.session.surface.nodes] },
-    eventAt(seq) { return bySeq.get(seq); },
-    append(type, data, opts) {
-      const item = { seq: 9000 + this.appended.length, type, data, ...opts };
-      bySeq.set(item.seq, item);
-      this.appended.push(item);
-      throw new Error('G2 回归：保护路径不应 append');
-    },
-  };
-}
 
 function makeBuilt(compactionId, offsets = {}) {
   const messages = healthyMessages();
@@ -57,237 +41,6 @@ function latestTitleOf(built, sessionId) {
   });
   return items.find((item) => item.title.startsWith('最新用户消息') || item.title.startsWith('最后用户消息：'))?.title;
 }
-
-async function harness() {
-  const rootDir = await tempDir('cg-g2-');
-  const store = await MemoryStore.open({ rootDir, project: 'test-project' });
-  const audits = [];
-  const handlers = [];
-  const ctx = {
-    get() { return undefined; },
-    logger: { info() {}, warn() {}, error() {} },
-    on(name, handler) { handlers.push({ event: name, handler }); return () => {}; },
-  };
-  const guard = new CompressionGuard({
-    resolveScope: () => ({ mode: 'single-root', root: 'D:/work/g2', cwd: '', governed: true, skipReason: null, unattributed: false }),
-    ctx, store, hostVersion: '0.2.1-rc.2', rootId: 'root-g2', projectRoot: 'D:/work/g2', logger: ctx.logger,
-    audit: { append(event, details) { audits.push({ event, details }); return true; } },
-    rootAudit: { append() {} },
-  });
-  guard.start();
-  const handler = handlers[0].handler;
-  const emitStart = (session, built) => handler(session, eventOf(built, 'compaction/start'));
-  const emitRest = (session, built) => {
-    handler(session, eventOf(built, 'compaction/summary'));
-    handler(session, checkpointOf(built));
-    session.surface.nodes = [...built.postSurface];
-    handler(session, eventOf(built, 'compaction/end'));
-  };
-  const emitAll = (session, built) => { emitStart(session, built); emitRest(session, built); };
-  const settle = async () => {
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    await guard.flush().catch(() => {});
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    await new Promise((resolve) => setImmediate(resolve));
-  };
-  const cleanup = async () => {
-    await guard.flush().catch(() => {});
-    guard.stop();
-    await store.close().catch(() => {});
-    await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }).catch(() => {});
-  };
-  return { store, guard, audits, handler, emitStart, emitRest, emitAll, settle, cleanup };
-}
-
-function latestCheckOf(guard) {
-  return guard.status.lastReport?.checks?.find((item) => item.name === 'latest-user-message');
-}
-const lossesOf = (audits, compactionId) => audits.filter((item) => item.event === 'compaction-loss' && item.details?.compactionId === compactionId);
-
-function runtimeFor(store, audits) {
-  const handlers = [];
-  const ctx = {
-    get() { return undefined; },
-    logger: { info() {}, warn() {}, error() {} },
-    on(name, handler) { handlers.push({ event: name, handler }); return () => {}; },
-  };
-  const guard = new CompressionGuard({
-    resolveScope: () => ({ mode: 'single-root', root: 'D:/work/g2', cwd: '', governed: true, skipReason: null, unattributed: false }),
-    ctx, store, hostVersion: '0.2.1-rc.2', rootId: 'root-g2', projectRoot: 'D:/work/g2', logger: ctx.logger,
-    audit: { append(event, details) { audits.push({ event, details }); return true; } },
-    rootAudit: { append() {} },
-  });
-  guard.start();
-  return { guard, handler: handlers[0].handler };
-}
-
-async function settleRuntime(guard) {
-  await new Promise((resolve) => setTimeout(resolve, 25));
-  await guard.flush().catch(() => {});
-  await new Promise((resolve) => setTimeout(resolve, 10));
-  await new Promise((resolve) => setImmediate(resolve));
-}
-
-function emitWith(handler, session, built) {
-  handler(session, eventOf(built, 'compaction/start'));
-  handler(session, eventOf(built, 'compaction/summary'));
-  handler(session, checkpointOf(built));
-  session.surface.nodes = [...built.postSurface];
-  handler(session, eventOf(built, 'compaction/end'));
-}
-
-test('G2 positive：同会话同标题两周期，deduped 新条由第一周期已 materialized、同 kind 的合法保护条覆盖（仅按现判据 pass）', async () => {
-  const h = await harness();
-  try {
-    const built1 = makeBuilt('g2-pos-1');
-    const session1 = liveSession(built1);
-    h.emitAll(session1, built1);
-    await h.settle();
-    const write1 = h.audits.find((item) => item.event === 'protection-write' && item.details.compactionId === 'g2-pos-1');
-    assert.ok(write1?.details.ids.length >= 3);
-    const target1 = write1.details.ids[0];
-    const targetEntry = h.store.getMaterialized(target1);
-    assert.equal(targetEntry.writer, 'rule');
-    assert.equal(targetEntry.protectionKind, 'latest-user');
-    assert.equal(targetEntry.status, 'proposed');
-
-    const built2 = makeBuilt('g2-pos-2', { startSeq: 200, summarySeq: 201, checkpointSeq: 202, endSeq: 203 });
-    const session2 = liveSession(built2);
-    h.emitAll(session2, built2);
-    await h.settle();
-    const write2 = h.audits.find((item) => item.event === 'protection-write' && item.details.compactionId === 'g2-pos-2');
-    assert.equal(write2.details.ids.length, 0, '第二周期同标题全 deduped、不新落盘');
-    assert.ok(write2.details.dedupedIds.includes(write2.details.dedupedIds[0]));
-    const latest2 = latestCheckOf(h.guard);
-    assert.equal(latest2.status, 'pass');
-    assert.equal(latest2.coveredByProtection, target1, '覆盖目标是第一周期已物化合法保护条（同 kind）');
-    assert.equal(h.guard.status.lastReport.ok, true);
-    assert.deepEqual(lossesOf(h.audits, 'g2-pos-2'), [], '按现 coverage 判据不写 loss；G3：不表上下文无损');
-    assert.equal(session2.appended.length, 0);
-  } finally {
-    await h.cleanup();
-  }
-});
-
-test('G2 negative 未物化 pending：同标题目标仅在未 materialize 的保护 journal（get 可见）→ 不授覆盖，latest fail + loss', async () => {
-  const h = await harness();
-  try {
-    const built = makeBuilt('g2-pending');
-    const title = latestTitleOf(built, 'session-g2');
-    assert.ok(title);
-    const pending = h.store.protectSync({
-      cycleKey: 'g2-pending-seed', compactionId: 'g2-pending-seed', sessionId: 'session-g2',
-      items: [{ type: 'fact', title, detail: 'pending seed detail（未物化）', source: 'session:seed#1' }],
-    });
-    const pendingId = pending[0].id;
-    assert.equal(h.store.get(pendingId).status, 'proposed', 'get 能看见 pending');
-    assert.equal(h.store.getMaterialized(pendingId), null, 'pending 不在已物化 #entries');
-
-    const session = liveSession(built);
-    h.emitAll(session, built);
-    await h.settle();
-    const latest = latestCheckOf(h.guard);
-    assert.equal(latest.status, 'fail', 'pending 目标未物化，不得授 coverage');
-    assert.equal(latest.coveredByProtection, undefined);
-    assert.equal(h.guard.status.lastReport.ok, false);
-    const loss = lossesOf(h.audits, 'g2-pending');
-    assert.equal(loss.length, 1);
-    assert.equal(loss[0].details.disposition, 'unacceptable');
-  } finally {
-    await h.cleanup();
-  }
-});
-
-test('G2 negative superseded：第一周期目标在第二周期前被合法 supersede → 旧条不再等价，第二周期不授覆盖', async () => {
-  const h = await harness();
-  try {
-    const built1 = makeBuilt('g2-sup-1');
-    const session1 = liveSession(built1);
-    h.emitAll(session1, built1);
-    await h.settle();
-    const target1 = h.audits.find((item) => item.event === 'protection-write' && item.details.compactionId === 'g2-sup-1').details.ids[0];
-    const replaced = await h.store.supersede(target1, {
-      type: 'fact', title: 'G2 replacement different title', detail: 'replacement detail', source: 'probe:manual', writer: 'user',
-    });
-    assert.equal(replaced.superseded.status, 'superseded');
-    assert.equal(h.store.getMaterialized(target1).status, 'superseded');
-
-    const built2 = makeBuilt('g2-sup-2', { startSeq: 300, summarySeq: 301, checkpointSeq: 302, endSeq: 303 });
-    const session2 = liveSession(built2);
-    h.emitAll(session2, built2);
-    await h.settle();
-    const latest = latestCheckOf(h.guard);
-    assert.equal(latest.status, 'fail');
-    assert.notEqual(latest.coveredByProtection, target1);
-    assert.equal(h.guard.status.lastReport.ok, false);
-    const loss = lossesOf(h.audits, 'g2-sup-2');
-    assert.equal(loss.length, 1);
-    assert.equal(loss[0].details.disposition, 'unacceptable');
-  } finally {
-    await h.cleanup();
-  }
-});
-
-test('G2 negative expired：第二周期 start 已把 dedupedInto 指向旧目标，但 verify 前旧目标被合法 expire → 不授覆盖，fail+loss', async () => {
-  const h = await harness();
-  try {
-    const built1 = makeBuilt('g2-exp-1');
-    const session1 = liveSession(built1);
-    h.emitAll(session1, built1);
-    await h.settle();
-    const target1 = h.audits.find((item) => item.event === 'protection-write' && item.details.compactionId === 'g2-exp-1').details.ids[0];
-    assert.equal(h.store.getMaterialized(target1).status, 'proposed');
-
-    const built2 = makeBuilt('g2-exp-2', { startSeq: 400, summarySeq: 401, checkpointSeq: 402, endSeq: 403 });
-    const session2 = liveSession(built2);
-    h.emitStart(session2, built2);
-    const expired = await h.store.expire(target1);
-    assert.equal(expired.status, 'expired');
-    assert.equal(h.store.getMaterialized(target1).status, 'expired');
-    h.emitRest(session2, built2);
-    await h.settle();
-    const latest = latestCheckOf(h.guard);
-    assert.equal(latest.status, 'fail');
-    assert.equal(latest.coveredByProtection, undefined);
-    assert.equal(h.guard.status.lastReport.ok, false);
-    const loss = lossesOf(h.audits, 'g2-exp-2');
-    assert.equal(loss.length, 1);
-    assert.equal(loss[0].details.disposition, 'unacceptable');
-  } finally {
-    await h.cleanup();
-  }
-});
-
-test('G2 negative ordinary：根库普通 writer:user active 同标题条不是保护记录 → 不授覆盖，latest fail + loss', async () => {
-  const h = await harness();
-  try {
-    const built = makeBuilt('g2-ordinary');
-    const title = latestTitleOf(built, 'session-g2');
-    const ordinary = await h.store.create({
-      type: 'fact', title, detail: 'ordinary user active entry with same title', writer: 'user',
-    });
-    assert.equal(ordinary.status, 'active');
-    assert.equal(ordinary.writer, 'user');
-    assert.equal(ordinary.protectionKind, undefined);
-
-    const session = liveSession(built);
-    h.emitAll(session, built);
-    await h.settle();
-    const latest = latestCheckOf(h.guard);
-    assert.equal(latest.status, 'fail', '普通条不得当保护覆盖凭据');
-    assert.equal(latest.coveredByProtection, undefined);
-    assert.equal(h.guard.status.lastReport.ok, false);
-    const loss = lossesOf(h.audits, 'g2-ordinary');
-    assert.equal(loss.length, 1);
-    assert.equal(loss[0].details.disposition, 'unacceptable');
-    const latestEntry = h.audits.find((item) => item.event === 'protection-write' && item.details.compactionId === 'g2-ordinary').details.dedupedIds?.[0];
-    assert.ok(latestEntry);
-    const ordinaryNow = h.store.getMaterialized(ordinary.id);
-    assert.equal(ordinaryNow.status, 'active');
-  } finally {
-    await h.cleanup();
-  }
-});
 
 test('G2 sidecar 持久化：protectionKind 只进 protection/.entry-kinds，topics 保持 1.1.1 v1 格式；重开仍保留同 kind', async () => {
   const rootDir = await tempDir('cg-g2-kind-');
@@ -322,11 +75,10 @@ test('G2 sidecar 持久化：protectionKind 只进 protection/.entry-kinds，top
   }
 });
 
-test('G2/H 旧版已物化保护条无 sidecar、无 protectionKind：按固定保护结构推断同 kind，同标题新周期 dedupe 仍覆盖，不误报 loss', async () => {
+test('G2/H 旧版已物化保护条无 sidecar、无 protectionKind：按固定保护结构推断同 kind；同标题新周期由旧 store dedupe 指向旧保护条而非普通条', async () => {
   const base = await tempDir('cg-g2-legacy-');
   const rootDir = path.join(base, 'memory');
   let store = null;
-  let guard = null;
   try {
     store = await MemoryStore.open({ rootDir, project: 'test-project' });
     const seedBuilt = makeBuilt('g2-legacy-seed');
@@ -359,45 +111,28 @@ test('G2/H 旧版已物化保护条无 sidecar、无 protectionKind：按固定�
       assert.equal(legacy?.protectionKind, meta[index].kind, '旧保护条通过结构推断恢复同 kind');
     }
 
-    const audits = [];
-    const handlers = [];
-    const ctx = {
-      get() { return undefined; },
-      logger: { info() {}, warn() {}, error() {} },
-      on(name, handler) { handlers.push({ event: name, handler }); return () => {}; },
-    };
-    guard = new CompressionGuard({
-      resolveScope: () => ({ mode: 'single-root', root: 'D:/work/g2', cwd: '', governed: true, skipReason: null, unattributed: false }),
-      ctx, store, hostVersion: '0.2.1-rc.2', rootId: 'root-g2', projectRoot: 'D:/work/g2', logger: ctx.logger,
-      audit: { append(event, details) { audits.push({ event, details }); return true; } },
-      rootAudit: { append() {} },
+    // R-03：旧条只做旧 store 的去重/可查性护栏，不再要求 runtime 借旧 MEM-ID 当本周期 coverage。
+    // 旧 store 去重仍须优先落在已恢复 kind 的旧保护条上，不能滑到普通 writer:user 同标题条。
+    const latestSeed = store.getMaterialized(seedIds[meta.findIndex((item) => item.kind === 'latest-user')]);
+    assert.ok(latestSeed);
+    const ordinaryDraft = await store.create({
+      type: 'fact', title: '普通同标题对照（先占位再改名）', detail: 'ordinary same-title shadow, not protection', writer: 'user',
     });
-    guard.start();
-    const handler = handlers[0].handler;
-    const built2 = makeBuilt('g2-legacy-dedupe', { startSeq: 500, summarySeq: 501, checkpointSeq: 502, endSeq: 503 });
-    const session2 = liveSession(built2);
-    handler(session2, eventOf(built2, 'compaction/start'));
-    handler(session2, eventOf(built2, 'compaction/summary'));
-    handler(session2, checkpointOf(built2));
-    session2.surface.nodes = [...built2.postSurface];
-    handler(session2, eventOf(built2, 'compaction/end'));
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    await guard.flush().catch(() => {});
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    await new Promise((resolve) => setImmediate(resolve));
-
-    const write = audits.find((item) => item.event === 'protection-write' && item.details.compactionId === 'g2-legacy-dedupe');
-    assert.equal(write?.details.ids.length, 0, '旧目标仍在去重窗内，不重复落盘');
-    assert.equal(write?.details.dedupedIds.length, seeds.length);
-    const latest = guard.status.lastReport?.checks?.find((item) => item.name === 'latest-user-message');
-    const latestSeedId = seedIds[meta.findIndex((item) => item.kind === 'latest-user')];
-    assert.equal(latest?.status, 'pass');
-    assert.equal(latest?.coveredByProtection, latestSeedId, '兼容旧条：同 kind 的旧保护记录可作覆盖凭据');
-    assert.equal(guard.status.lastReport?.ok, true);
-    assert.deepEqual(lossesOf(audits, 'g2-legacy-dedupe'), [], '按现行 coverage 判据不写 loss；G3：不表上下文无损');
+    assert.equal(ordinaryDraft.protectionKind, undefined);
+    const ordinary = await store.update(ordinaryDraft.id, { title: latestSeed.title });
+    assert.equal(ordinary.protectionKind, undefined);
+    const probe = store.protectSync({
+      cycleKey: 'g2-legacy-dedupe', compactionId: 'g2-legacy-dedupe', sessionId: 'session-g2',
+      items: [{ type: 'fact', title: latestSeed.title, detail: 'legacy store dedupe probe', source: 'session:g2#probe', evidence: 'compaction:g2-legacy-dedupe', protectionKind: 'latest-user' }],
+    });
+    assert.equal(probe[0].deduped, true, '旧目标仍在去重窗内，新周期不重复落盘');
+    assert.equal(probe[0].dedupedInto, latestSeed.id, '同 kind 已物化旧保护条优先于普通同标题条');
+    assert.notEqual(probe[0].dedupedInto, ordinary.id);
+    await store.discardProtection('g2-legacy-dedupe');
+    const negative = JSON.parse(await fs.readFile(path.join(rootDir, 'protection', '.ordinary-ids'), 'utf8'));
+    assert.equal(negative.ids.includes(latestSeed.id), false, '真实旧保护条不因新普通同标题条进入负向台账');
+    assert.equal(store.getMaterialized(latestSeed.id).protectionKind, 'latest-user', '旧保护条 kind 不被普通同标题写改写');
   } finally {
-    guard?.stop();
-    await guard?.flush().catch(() => {});
     await store?.close().catch(() => {});
     await fs.rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }).catch(() => {});
   }
@@ -446,21 +181,23 @@ test('G2 sidecar 边界校验：非法 kind/ID/形状只告警不损坏可写性
   }
 });
 
-test('G2/O1 公开 create 的普通 writer:rule 自动化条凑齐旧结构且 ID>=1000：负向台账排除，不获 kind、不写 sidecar、不授覆盖，假 pass 消失', async () => {
+test('G2/O1 公开 create 的普通 writer:rule 自动化条凑齐旧结构且 ID>=1000：负向台账排除，不获 kind、不写 sidecar、不被旧 store 选作同标题保护目标', async () => {
   const base = await tempDir('cg-g2-o1-');
   const rootDir = path.join(base, 'memory');
   let store = null;
-  let guard = null;
   try {
     store = await MemoryStore.open({ rootDir, project: 'test-project' });
-    let audits = [];
-    let rt = runtimeFor(store, audits);
-    guard = rt.guard;
     const built1 = makeBuilt('g2-o1-1', { startSeq: 100, summarySeq: 101, checkpointSeq: 102, endSeq: 103 });
-    emitWith(rt.handler, liveSession(built1), built1);
-    await settleRuntime(guard);
-    const write1 = audits.find((item) => item.event === 'protection-write' && item.details.compactionId === 'g2-o1-1');
-    const latestEntry = write1.details.ids.map((id) => store.getMaterialized(id)).find((entry) => entry?.protectionKind === 'latest-user');
+    const snapshot1 = snapshotProtection(built1.session);
+    const made1 = buildProtectionItems(snapshot1, {
+      sessionId: 'session-g2', compactionId: 'g2-o1-1', cycleKey: 'g2-o1-1', manual: true, captureTitle: true,
+    });
+    const seeds1 = store.protectSync({
+      cycleKey: 'g2-o1-1', compactionId: 'g2-o1-1', sessionId: 'session-g2',
+      items: made1.items.map((item, index) => ({ ...item, protectionKind: made1.meta[index].kind })),
+    });
+    assert.equal((await store.materializeProtection('g2-o1-1')).moved, seeds1.length);
+    const latestEntry = seeds1.map((entry) => store.getMaterialized(entry.id)).find((entry) => entry?.protectionKind === 'latest-user');
     assert.ok(latestEntry, '先有真实保护条 latest-user');
     assert.ok(Number(latestEntry.id.split('-').at(-1)) >= 1000);
     await store.expire(latestEntry.id);
@@ -478,15 +215,10 @@ test('G2/O1 公开 create 的普通 writer:rule 自动化条凑齐旧结构且 I
     const ordinaryBefore = JSON.parse(await fs.readFile(path.join(rootDir, 'protection', '.ordinary-ids'), 'utf8'));
     assert.equal(ordinaryBefore.version, 1);
     assert.ok(ordinaryBefore.ids.includes(ordinary.id), '公开 create 写入负向台账');
-    guard.stop();
-    guard = null;
     await store.close();
     store = null;
 
-    audits = [];
     store = await MemoryStore.open({ rootDir, project: 'test-project' });
-    rt = runtimeFor(store, audits);
-    guard = rt.guard;
     const again = store.getMaterialized(ordinary.id);
     assert.equal(again?.writer, 'rule');
     assert.equal(again?.status, 'active');
@@ -497,25 +229,30 @@ test('G2/O1 公开 create 的普通 writer:rule 自动化条凑齐旧结构且 I
     const ordinaryAfter = JSON.parse(await fs.readFile(path.join(rootDir, 'protection', '.ordinary-ids'), 'utf8'));
     assert.ok(ordinaryAfter.ids.includes(ordinary.id));
 
+    // R-03：不要求 runtime 沿旧 MEM-ID 借证；旧 store 的“普通条不是合法保护目标”仍以旧公开 API 直接验证。
+    // 最新用户旧保护条已 expired，窗口内同标题只剩普通条：旧保护写入必须全部 dedupe 到它而不新签 id，
+    // 且旧 store 绝不给它补 protectionKind 或正向标签；本周期该拿 psev 与否由新域测试验证。
     const built2 = makeBuilt('g2-o1-2', { startSeq: 300, summarySeq: 301, checkpointSeq: 302, endSeq: 303 });
-    emitWith(rt.handler, liveSession(built2), built2);
-    await settleRuntime(guard);
-    const write2 = audits.find((item) => item.event === 'protection-write' && item.details.compactionId === 'g2-o1-2');
-    assert.deepEqual(write2.details.ids, [], '普通条不落盘、新同标题保护条 deduped');
-    assert.equal(write2.details.dedupedIds.length, 4);
-    const latest = latestCheckOf(guard);
-    assert.equal(latest?.status, 'fail', '普通条不是合法覆盖 target');
-    assert.equal(latest?.coveredByProtection, undefined);
-    assert.notEqual(latest?.coveredByProtection, ordinary.id);
-    assert.equal(guard.status.lastReport?.ok, false, '假 pass 消失');
-    const losses = lossesOf(audits, 'g2-o1-2');
-    assert.equal(losses.length, 1, '真实未获有效覆盖仍记 loss');
-    assert.equal(losses[0].details.disposition, 'unacceptable');
-    assert.ok(losses[0].details.failures.includes('latest-user-message'));
+    const made2 = buildProtectionItems(snapshotProtection(built2.session), {
+      sessionId: 'session-g2', compactionId: 'g2-o1-2', cycleKey: 'g2-o1-2', manual: true, captureTitle: true,
+    });
+    const probe2 = store.protectSync({
+      cycleKey: 'g2-o1-2', compactionId: 'g2-o1-2', sessionId: 'session-g2',
+      items: made2.items.map((item, index) => ({ ...item, protectionKind: made2.meta[index].kind })),
+    });
+    const materialized2 = await store.materializeProtection('g2-o1-2');
+    assert.deepEqual(materialized2.ids, [], '普通条不落盘、新同标题保护条 deduped');
+    assert.equal(materialized2.dedupedIds.length, 4);
+    assert.equal(probe2[0].dedupedInto, ordinary.id);
+    assert.equal(ordinaryAfter.ids.includes(ordinary.id), true);
+    const ordinaryFinal = store.getMaterialized(ordinary.id);
+    assert.equal(ordinaryFinal?.protectionKind, undefined, '普通条始终不是合法保护目标');
+    assert.equal(ordinaryFinal?.status, 'active');
+    assert.equal(ordinaryFinal?.writer, 'rule');
+    const kindsFinal = JSON.parse(await fs.readFile(path.join(rootDir, 'protection', '.entry-kinds'), 'utf8'));
+    assert.equal(Object.hasOwn(kindsFinal.kinds, ordinary.id), false, '普通条始终不进正向 sidecar');
 
     // 负向台账损坏 → fail-closed：本次不把未登记普通条推断成保护条，也不自动重写/冻结损坏的台账。
-    guard.stop();
-    guard = null;
     await store.close();
     store = null;
     const ordinaryLedgerPath = path.join(rootDir, 'protection', '.ordinary-ids');
@@ -534,8 +271,6 @@ test('G2/O1 公开 create 的普通 writer:rule 自动化条凑齐旧结构且 I
     assert.equal(store.getMaterialized(ordinary.id)?.protectionKind, undefined, '恢复负向台账后普通条仍被负向排除');
     assert.equal(store.status.writable, true);
   } finally {
-    guard?.stop();
-    await guard?.flush().catch(() => {});
     await store?.close().catch(() => {});
     await fs.rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }).catch(() => {});
   }
@@ -630,13 +365,12 @@ test('G2/O1 可恢复 fail-closed：负向缺失/损坏/含非法项或水位缺
   }
 });
 
-test('G2/R6 fail-closed 窗口内 create/update/supersede 的普通结构条写 pending；恢复旧负向备份+水位推进后合并负向，不误标/不授覆盖，真实旧保护条仍恢复', async () => {
+test('G2/R6 fail-closed 窗口内 create/update/supersede 的普通结构条写 pending；恢复旧负向备份+水位推进后合并负向，不误标，真实旧保护条仍恢复', async () => {
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   for (const mode of ['created-proposed', 'created-active-updated', 'superseded']) {
     const base = await tempDir(`cg-g2-r6-${mode}-`);
     const rootDir = path.join(base, 'memory');
     let store = null;
-    let guard = null;
     try {
       store = await MemoryStore.open({ rootDir, project: 'test-project' });
       const seedCycle = `g2-r6-seed-${mode}`;
@@ -744,7 +478,7 @@ test('G2/R6 fail-closed 窗口内 create/update/supersede 的普通结构条写 
       assert.equal(positiveAfter.kinds[legacyTarget.id], 'latest-user');
       assert.equal(Object.hasOwn(positiveAfter.kinds, windowEntry.id), false, `${mode}: 窗口普通条不进正向标签`);
 
-      // 用窗口普通条的同标题跑真实周期：目标无 kind，绝不授覆盖；真实未覆盖仍 unacceptable loss。
+      // 用窗口普通条的同标题再做旧 store 保护写入：目标仍无 kind，占号/去重不能把它洗成真保护。
       await store.expire(legacyTarget.id);
       const probeCycle = `g2-r6-dedupe-probe-${mode}`;
       const probe = store.protectSync({
@@ -754,24 +488,14 @@ test('G2/R6 fail-closed 窗口内 create/update/supersede 的普通结构条写 
       assert.equal(probe[0].deduped, true);
       assert.equal(probe[0].dedupedInto, windowEntry.id, `${mode}: 同标题周期确实 dedupe 到窗口普通条`);
       await store.discardProtection(probeCycle);
-
-      const audits = [];
-      const rt = runtimeFor(store, audits);
-      guard = rt.guard;
-      const built2 = makeBuilt(`g2-r6-cycle-${mode}`, { startSeq: 500, summarySeq: 501, checkpointSeq: 502, endSeq: 503 });
-      emitWith(rt.handler, liveSession(built2), built2);
-      await settleRuntime(guard);
-      const latest = latestCheckOf(guard);
-      assert.equal(latest?.status, 'fail', `${mode}: 窗口普通条不得被当合法覆盖 target`);
-      assert.equal(latest?.coveredByProtection, undefined);
-      assert.equal(guard.status.lastReport?.ok, false);
-      const losses = lossesOf(audits, `g2-r6-cycle-${mode}`);
-      assert.equal(losses.length, 1);
-      assert.equal(losses[0].details.disposition, 'unacceptable');
-      assert.ok(losses[0].details.failures.includes('latest-user-message'));
+      assert.equal(store.getMaterialized(windowEntry.id)?.protectionKind, undefined, `${mode}: 窗口普通条仍不因后续同标题保护写入而获 kind`);
+      const negativeFinal = JSON.parse(await fs.readFile(ordinaryPath, 'utf8'));
+      assert.ok(negativeFinal.ids.includes(windowEntry.id), `${mode}: 窗口普通条持续在负向台账，未被正向化`);
+      const kindsFinal = JSON.parse(await fs.readFile(kindsPath, 'utf8'));
+      assert.equal(Object.hasOwn(kindsFinal.kinds, windowEntry.id), false, `${mode}: 窗口普通条不进正向 sidecar`);
+      assert.equal(store.getMaterialized(legacyTarget.id)?.status, 'expired', `${mode}: 旧真保护条按旧生命周期保持 expired`);
+      assert.equal(store.getMaterialized(windowEntry.id)?.title, targetTitle);
     } finally {
-      guard?.stop();
-      await guard?.flush().catch(() => {});
       await store?.close().catch(() => {});
       await fs.rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }).catch(() => {});
     }
@@ -1000,11 +724,10 @@ test('G2/R6 健康主负向写失败：回退 pending 成功可恢复合并；�
   }
 });
 
-test('G2/B1 在途保护条与公开 create 不撞号：普通条避开未物化保护 ID，materialize 不跳过真保护，重开标签一致，真实周期由真保护覆盖而非普通条', async () => {
+test('G2/B1 在途保护条与公开 create 不撞号：普通条避开未物化保护 ID，materialize 不跳过真保护，重开标签一致，普通条始终不是保护目标', async () => {
   const base = await tempDir('cg-g2-b1-');
   const rootDir = path.join(base, 'memory');
   let store = null;
-  let guard = null;
   try {
     store = await MemoryStore.open({ rootDir, project: 'test-project' });
     const seedBuilt = makeBuilt('b1-seed', { startSeq: 100, summarySeq: 101, checkpointSeq: 102, endSeq: 103 });
@@ -1085,27 +808,19 @@ test('G2/B1 在途保护条与公开 create 不撞号：普通条避开未物化
     assert.ok(negative.ids.includes(ordinary.id));
     assert.equal(negative.ids.includes(c2[0].id), false);
 
-    // 真实 CompressionGuard 周期：latest 由真正的 c2 保护条覆盖（不是普通条）；无假 pass、无漏保护。
-    const audits = [];
-    const rt = runtimeFor(store, audits);
-    guard = rt.guard;
-    const built = makeBuilt('b1-cycle', { startSeq: 500, summarySeq: 501, checkpointSeq: 502, endSeq: 503 });
-    emitWith(rt.handler, liveSession(built), built);
-    await settleRuntime(guard);
-    const latest = latestCheckOf(guard);
-    assert.equal(latest?.status, 'pass');
-    assert.equal(latest?.coveredByProtection, c2[0].id, '覆盖 target 必须是真实保护条 ID');
-    assert.notEqual(latest?.coveredByProtection, ordinary.id);
-    assert.equal(guard.status.lastReport?.ok, true);
-    assert.deepEqual(lossesOf(audits, 'b1-cycle'), []);
-    const covered = audits.filter((item) => item.event === 'protection-covered');
-    const coveredIds = covered.flatMap((item) => item.details?.ids ?? []);
-    assert.ok(coveredIds.includes(c2[0].id));
-    assert.equal(coveredIds.includes(ordinary.id), false, '普通条不得出现在 protection-covered 的 target ids');
+    // R-03：runtime 的 coverage 只来自本周期 psev 安全域，不再借旧 MEM-ID；
+    // 旧 store 的“普通条不能当保护目标、真保护优先去重”继续完整保留：
+    // 先查负向台账与正向标签都不含 ordinary；再次物化不产生任何额外 moved/冲突/归档。
+    assert.equal(negative.ids.includes(ordinary.id), true, '普通条始终在负向台账');
+    assert.equal(negative.ids.includes(c2[0].id), false, '真保护 c2 始终不在负向台账');
+    assert.equal(Object.hasOwn(kinds.kinds, ordinary.id), false, '普通条不得进入正向标签');
+    assert.equal(kinds.kinds[c2[0].id], 'latest-user', '真保护 c2 的正向标签不变');
+    const again = await store.materializeProtection('b1-c2');
+    assert.equal(again.moved, 0);
+    assert.deepEqual(again.conflicts ?? [], []);
     assert.equal(store.getMaterialized(ordinary.id)?.protectionKind, undefined);
+    assert.equal(store.getMaterialized(c2[0].id)?.protectionKind, 'latest-user');
   } finally {
-    guard?.stop();
-    await guard?.flush().catch(() => {});
     await store?.close().catch(() => {});
     await fs.rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }).catch(() => {});
   }
@@ -1169,11 +884,10 @@ test('G2/S1 旧根首开三本台账缺失+水位合法：同时初始化合法�
 test('G2/R10-1 materialize 幂等：同进程 Promise.all 双调用仅一次 moved，残留同 journal 崩溃重放识别同一保护记录不降级、不归档、不写负向', async () => {
   for (const mode of ['concurrent', 'crash-residual-replay']) {
     const base = await tempDir(`cg-g2-r10-${mode}-`);
-    const rootDir = path.join(base, 'memory');
-    const protectionDir = path.join(rootDir, 'protection');
-    let store = null;
-    let guard = null;
-    try {
+      const rootDir = path.join(base, 'memory');
+      const protectionDir = path.join(rootDir, 'protection');
+      let store = null;
+      try {
       store = await MemoryStore.open({ rootDir, project: 'test-project' });
       const builtSeed = makeBuilt(`r10-${mode}-seed`, { startSeq: 100, summarySeq: 101, checkpointSeq: 102, endSeq: 103 });
       const title = latestTitleOf(builtSeed, 'session-g2');
@@ -1227,20 +941,21 @@ test('G2/R10-1 materialize 幂等：同进程 Promise.all 双调用仅一次 mov
       assert.equal(store.warnings.some((line) => line.includes('conflicts with an existing materialized entry') || line.includes('unreadable entries')), false, `${mode}: 无冲突/skipped 警告`);
       await assert.rejects(fs.access(journalPath), /ENOENT/);
 
-      const audits = [];
-      const rt = runtimeFor(store, audits);
-      guard = rt.guard;
-      const built = makeBuilt(`r10-${mode}-cycle`, { startSeq: 500, summarySeq: 501, checkpointSeq: 502, endSeq: 503 });
-      emitWith(rt.handler, liveSession(built), built);
-      await settleRuntime(guard);
-      const latest = latestCheckOf(guard);
-      assert.equal(latest?.status, 'pass', `${mode}: 真实周期 latest pass`);
-      assert.equal(latest?.coveredByProtection, id, `${mode}: 覆盖 target 仍是已物化真保护`);
-      assert.equal(guard.status.lastReport?.ok, true);
-      assert.deepEqual(lossesOf(audits, `r10-${mode}-cycle`), []);
+      // R-03：不再要求 runtime 借已物化旧 MEM-ID 作 coverage；旧护栏继续确认已物化的同一保护记录
+      // 可跨重开读回、第三次物化仍幂等、且不会被误降级/归档/标负向。
+      await store.close();
+      store = null;
+      store = await MemoryStore.open({ rootDir, project: 'test-project' });
+      const reopened = store.getMaterialized(id);
+      assert.equal(reopened?.protectionKind, 'latest-user', `${mode}: 重开真保护 kind 保持`);
+      assert.equal(reopened?.title, title);
+      const third = await store.materializeProtection(cycle);
+      assert.equal(third.moved, 0, `${mode}: 重开后再次物化仍无重复移动`);
+      assert.deepEqual(third.conflicts ?? [], [], `${mode}: 重开后仍无冲突`);
+      assert.equal(store.getMaterialized(id)?.protectionKind, 'latest-user', `${mode}: 幂等后 kind 未变`);
+      const negativeAfter = JSON.parse(await fs.readFile(path.join(protectionDir, '.ordinary-ids'), 'utf8'));
+      assert.equal(negativeAfter.ids.includes(id), false, `${mode}: 再物化后仍不写负向台账`);
     } finally {
-      guard?.stop();
-      await guard?.flush().catch(() => {});
       await store?.close().catch(() => {});
       await fs.rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }).catch(() => {});
     }
@@ -1252,7 +967,6 @@ test('G2/R10-1 真冲突仍降级普通 owner 并整册归档留审；混合 jou
   const rootDir = path.join(base, 'memory');
   const protectionDir = path.join(rootDir, 'protection');
   let store = null;
-  let guard = null;
   try {
     store = await MemoryStore.open({ rootDir, project: 'test-project' });
     const seedBuilt = makeBuilt('r10-conflict-seed', { startSeq: 100, summarySeq: 101, checkpointSeq: 102, endSeq: 103 });
@@ -1336,7 +1050,8 @@ test('G2/R10-1 真冲突仍降级普通 owner 并整册归档留审；混合 jou
     assert.equal(existsSync(journalPath), false, '重试归档成功后源 journal 删除');
     assert.equal((await fs.readdir(orphanedPath)).filter((name) => name.endsWith('.json')).length, 1);
 
-    // 重开不再产生冲突/归档/改写；owner 仍无 kind/负向，真保护第二/基线仍保留；随后真实周期由本周期新真保护覆盖，绝不授 owner。
+    // 重开不再产生冲突/归档/改写；owner 仍无 kind/负向，真保护第二/基线仍保留。
+    // R-03：不再要求 runtime 把新一枚旧 MEM-ID 当 coverage；旧归属/归档护栏仍逐条保留。
     await store.close();
     store = await MemoryStore.open({ rootDir, project: 'test-project' });
     assert.equal(store.warnings.some((line) => line.includes('conflicts with an existing materialized entry')), false);
@@ -1344,36 +1059,46 @@ test('G2/R10-1 真冲突仍降级普通 owner 并整册归档留审；混合 jou
     assert.equal(store.getMaterialized(owner.id)?.detail, 'ordinary owner that must never be overwritten or labeled');
     assert.equal(store.getMaterialized(secondId)?.protectionKind, 'rules');
     assert.equal(store.getMaterialized(baseline[0].id)?.protectionKind, 'rules');
-    const audits = [];
-    const rt = runtimeFor(store, audits);
-    guard = rt.guard;
-    const built = makeBuilt('r10-after-conflict-cycle', { startSeq: 500, summarySeq: 501, checkpointSeq: 502, endSeq: 503 });
-    emitWith(rt.handler, liveSession(built), built);
-    await settleRuntime(guard);
-    const latest = latestCheckOf(guard);
-    assert.equal(latest?.status, 'pass');
-    assert.ok(latest?.coveredByProtection !== owner.id, '覆盖不得指向冲突普通 owner');
-    assert.match(String(latest?.coveredByProtection), /^MEM-/);
-    assert.equal(guard.status.lastReport?.ok, true);
-    assert.deepEqual(lossesOf(audits, 'r10-after-conflict-cycle'), []);
-    const coveredIds = audits.filter((item) => item.event === 'protection-covered').flatMap((item) => item.details?.ids ?? []);
-    assert.equal(coveredIds.includes(owner.id), false);
-    assert.ok(coveredIds.includes(latest.coveredByProtection));
+    const kindsFinal = JSON.parse(await fs.readFile(kindsPath, 'utf8'));
+    assert.equal(Object.hasOwn(kindsFinal.kinds, owner.id), false, 'owner 永不在正向标签');
+    assert.equal(kindsFinal.kinds[secondId], 'rules');
+    const negativeFinal = JSON.parse(await fs.readFile(path.join(protectionDir, '.ordinary-ids'), 'utf8'));
+    assert.ok(negativeFinal.ids.includes(owner.id), 'owner 始终在负向台账');
+    assert.equal(negativeFinal.ids.includes(secondId), false, '第二枚真保护不在负向台账');
+    assert.equal(negativeFinal.ids.includes(baseline[0].id), false, '基线真保护不在负向台账');
+    // 旧 store 再度物化已归档周期：无冲突、无追加移动、不再改写任何条；owner 永不被洗成真保护。
+    const afterReopen = await store.materializeProtection(conflictCycle);
+    assert.equal(afterReopen.moved, 0);
+    assert.deepEqual(afterReopen.conflicts ?? [], []);
+    assert.equal(store.getMaterialized(owner.id)?.protectionKind, undefined, '重开后再物化 owner 仍无 kind');
+    assert.equal(store.getMaterialized(owner.id)?.detail, 'ordinary owner that must never be overwritten or labeled');
+    assert.equal(store.getMaterialized(secondId)?.protectionKind, 'rules');
+    // 新同标题旧保护写入：dedupe 不得选择冲突 owner（已负向、无 kind）。若同标题真保护仍在窗内则必须指向真保护。
+    const later = store.protectSync({
+      cycleKey: 'r10-after-conflict-cycle', compactionId: 'r10-after-conflict-cycle', sessionId: 'session-g2',
+      items: [{
+        type: 'fact', title: targetTitle, detail: 'post-conflict same-title legacy protection probe',
+        source: 'session:r10#after', evidence: 'compaction:r10-after-conflict-cycle', protectionKind: 'latest-user',
+      }],
+    });
+    if (later[0].deduped === true) {
+      assert.notEqual(later[0].dedupedInto, owner.id, '旧 store 去重永不指向冲突普通 owner');
+      const pointed = store.getMaterialized(later[0].dedupedInto);
+      assert.equal(pointed?.protectionKind, 'latest-user', '去重目标若为旧条，则必须是真保护');
+    }
+    assert.equal(store.getMaterialized(owner.id)?.protectionKind, undefined, '新同标题旧保护写入后 owner 仍无 kind');
   } finally {
-    guard?.stop();
-    await guard?.flush().catch(() => {});
     await store?.close().catch(() => {});
     await fs.rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }).catch(() => {});
   }
 });
 
-test('G2/R11-FP 合法编辑 evidence/source 后残留旧 journal 重放：不可变身份仍判同一保护记录，kind/正向保持、无负向/归档，真实周期 pass', async () => {
+test('G2/R11-FP 合法编辑 evidence/source 后残留旧 journal 重放：不可变身份仍判同一保护记录，kind/正向保持、无负向/归档，旧 store 读回不变', async () => {
   for (const mode of ['evidence-edited', 'source-edited', 'both-edited']) {
     const base = await tempDir(`cg-g2-r11-${mode}-`);
     const rootDir = path.join(base, 'memory');
     const protectionDir = path.join(rootDir, 'protection');
     let store = null;
-    let guard = null;
     try {
       store = await MemoryStore.open({ rootDir, project: 'test-project' });
       const builtSeed = makeBuilt(`r11-${mode}-seed`, { startSeq: 100, summarySeq: 101, checkpointSeq: 102, endSeq: 103 });
@@ -1420,20 +1145,19 @@ test('G2/R11-FP 合法编辑 evidence/source 后残留旧 journal 重放：不�
       assert.equal(again.moved, 0);
       assert.deepEqual(again.conflicts ?? [], []);
 
-      const audits = [];
-      const rt = runtimeFor(store, audits);
-      guard = rt.guard;
-      const built = makeBuilt(`r11-${mode}-cycle`, { startSeq: 500, summarySeq: 501, checkpointSeq: 502, endSeq: 503 });
-      emitWith(rt.handler, liveSession(built), built);
-      await settleRuntime(guard);
-      const latest = latestCheckOf(guard);
-      assert.equal(latest?.status, 'pass', `${mode}: 真实周期 latest pass`);
-      assert.equal(latest?.coveredByProtection, id, `${mode}: 覆盖 target 仍该真保护`);
-      assert.equal(guard.status.lastReport?.ok, true);
-      assert.deepEqual(lossesOf(audits, `r11-${mode}-cycle`), []);
+      // R-03：不再要求 runtime 借该旧 MEM-ID 作 coverage；旧护栏继续确保重开读回同一记录且编辑值不被回滚。
+      await store.close();
+      store = null;
+      store = await MemoryStore.open({ rootDir, project: 'test-project' });
+      const afterReopen = store.getMaterialized(id);
+      assert.equal(afterReopen?.protectionKind, 'latest-user', `${mode}: 重开保持 kind`);
+      assert.equal(afterReopen?.title, owner?.title, `${mode}: 重开 title 保持`);
+      if (patch.evidence !== undefined) assert.equal(afterReopen?.evidence, patch.evidence, `${mode}: 重开不被旧值回滚 evidence`);
+      if (patch.source !== undefined) assert.equal(afterReopen?.source, patch.source, `${mode}: 重开不被旧值回滚 source`);
+      const stillNoOrphan = (await fs.readdir(path.join(protectionDir, 'orphaned')).catch(() => []))
+        .filter((name) => name.endsWith('.json'));
+      assert.deepEqual(stillNoOrphan, [], `${mode}: 重开仍无冲突归档`);
     } finally {
-      guard?.stop();
-      await guard?.flush().catch(() => {});
       await store?.close().catch(() => {});
       await fs.rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }).catch(() => {});
     }
