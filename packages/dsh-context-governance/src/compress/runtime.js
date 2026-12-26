@@ -2183,8 +2183,11 @@ export class CompressionGuard {
       startedAt: state?.snapshot?.capturedAt ?? null,
       lateSnapshot: state?.lateSnapshot === true,
       protectionWrite: state?.protectionWrite ?? 'not-attempted',
-      // 兼容旧报告字段名：只回显本次原谓词实际改判使用的覆盖 ID（checks.coveredByProtection）；
-      // 写时快照（state.evidenceIds）仅留作历史写入事实，可用的 coverage 也不是消费数。
+      // 兼容旧报告字段名：protectedEntries 是本周期被保护证据实际改判（原谓词 fail→pass）的
+      // checks.coveredByProtection ID 列表，不是可用证据数或历史写入数；自然 pass 不计，[] 不等于无可用证据/未保护。
+      // 可用 coverage 见 coverageFor()/证据明细；写时快照（state.evidenceIds）只留作历史 protection-write 事实。
+      // 审核核定 A：本字段与压缩结束、有本周期报告的 compaction-loss.entries 同义（后者只取本列表长度）；
+      // 自愈/重启结算的 rule-injection loss 另有 3 处固定 entries:0，沿用既有行为，不属本报告口径。沿用现键名，不新增 schema。
       protectedEntries: [...protectedEntries],
     };
     this.#reports.push(enriched);
@@ -3048,6 +3051,8 @@ export class CompressionGuard {
               trigger: manual ? 'manual' : 'auto',
               ...(state.manual === null ? { reason: 'late-mount' } : {}),
               failures: [...new Set(immediateFailures.map((item) => item.name))],
+              // compaction-loss.entries（压缩结束且有本周期报告的 loss）：与 report.protectedEntries 同义的
+              // “本周期被证据实际改判保护数量”，非可用 coverage 数或历史写入数；自然 pass 时为 0，不等于无可用证据/未保护。
               entries: state.report?.protectedEntries?.length ?? 0,
               lossClass: immediateFailures.some((item) => item.lossClass === 'b-class-loss') ? 'b-class-loss' : 'user-rule-loss',
               disposition: 'unacceptable',
