@@ -81,6 +81,29 @@ async function flush() {
   await new Promise((resolve) => setImmediate(resolve));
 }
 
+async function waitFor(predicate, message, timeoutMs = 10_000) {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < timeoutMs) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.fail(message);
+}
+
+async function waitForReport(guard, compactionId) {
+  await waitFor(
+    () => Promise.resolve(guard.status.lastReport?.compactionId === compactionId),
+    `compaction report was not ready for ${compactionId}`,
+  );
+}
+
+async function waitForCost(guard, compactionId) {
+  await waitFor(
+    () => Promise.resolve(guard.status.lastCost?.compactionId === compactionId),
+    `compaction-cost was not written for ${compactionId}`,
+  );
+}
+
 async function readAudit(store) {
   const file = path.join(store.rootDir, 'audit.jsonl');
   const text = await fs.readFile(file, 'utf8').catch(() => '');
@@ -124,7 +147,9 @@ test('1.1.2 auto（G3）：取消重建后经既有 materialized 覆盖判据 pa
     guard.start();
     try {
       emitThroughEnd(ctx, session, built);
-      // 让 end 的 microtask 先把周期挂到 pendingCosts，再来首条 assistant/message 补齐 tokensAfter。
+      // 先等本周期报告就绪：end 收尾的 microtask 已把周期挂到 pendingCosts，再来首条
+      // assistant/message 才能补齐 tokensAfter，而不是和固定短等待抢时序。
+      await waitForReport(guard, built.compactionId);
       await flush();
       await guard.flush();
       await flush();
@@ -137,6 +162,7 @@ test('1.1.2 auto（G3）：取消重建后经既有 materialized 覆盖判据 pa
       await guard.flush();
       await flush();
       await guard.flush();
+      await waitForCost(guard, built.compactionId);
       const audit = await readAudit(store);
       const losses = audit.filter((entry) => entry.event === 'compaction-loss');
       assert.equal(losses.length, 0, '按现行 protectionCoverage 判据：保护记录已物化→pass/不写 loss；仅表记录已物化，不表上下文无损、不背书原话仍在');
@@ -163,10 +189,12 @@ test('1.1.2 manual（G3）：已 materialized 保护条目按原覆盖判据 pas
     guard.start();
     try {
       emitThroughEnd(ctx, session, built);
+      await waitForReport(guard, built.compactionId);
       await flush();
       await guard.flush();
       await flush();
       await guard.flush();
+      // 该周期无 after usage 可补，成本行按原契约由 finally 的 stop() 冲刷。
       const audit = await readAudit(store);
       const losses = audit.filter((entry) => entry.event === 'compaction-loss');
       assert.equal(losses.length, 0);
@@ -188,18 +216,23 @@ test('1.1.2 两个周期（auto+manual + G2 deduped）：按现覆盖判据零 l
       const auto = lossBuilt('loss-pair-auto', { startSeq: 300 });
       const session = liveSession(auto, { appendFails: true });
       emitThroughEnd(ctx, session, auto);
+      await waitForReport(guard, auto.compactionId);
       await flush();
       await guard.flush();
       await flush();
       const manual = lossBuilt('loss-pair-manual', { manual: true, startSeq: 500 });
       const manualSession = liveSession(manual, { appendFails: true });
       emitThroughEnd(ctx, manualSession, manual);
+      await waitForReport(guard, manual.compactionId);
       await flush();
       await guard.flush();
       await flush();
       await guard.flush();
+      // 新周期 start 已先冲刷 auto 的待补成本行；此时末条应为 auto，stop 前先等到它。
+      await waitForCost(guard, auto.compactionId);
       // 无 tokenMeter/after usage 的成本行由 stop 冲刷（两周期都在等 after）。
       guard.stop();
+      await waitForCost(guard, manual.compactionId);
       const audit = await readAudit(store);
       const lossEntries = audit.filter((entry) => entry.event === 'compaction-loss');
       assert.equal(lossEntries.length, 0, JSON.stringify(lossEntries));
@@ -228,6 +261,7 @@ test('#10 保护通过（无 failures）→ 不写 loss', async () => {
     guard.start();
     try {
       emitThroughEnd(ctx, session, built);
+      await waitForReport(guard, built.compactionId);
       await flush();
       await guard.flush();
       await flush();
@@ -249,6 +283,7 @@ test('#10 晚挂载（未观测 start）→ manual:false/trigger:auto', async ()
     guard.start();
     try {
       emitWithoutStart(ctx, session, built);
+      await waitForReport(guard, built.compactionId);
       await flush();
       await guard.flush();
       await flush();

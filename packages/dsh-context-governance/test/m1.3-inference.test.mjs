@@ -85,6 +85,29 @@ async function flush() {
   for (let index = 0; index < 4; index += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
+async function waitFor(predicate, message, timeoutMs = 10_000) {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < timeoutMs) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.fail(message);
+}
+
+async function waitForReport(guard, compactionId) {
+  await waitFor(
+    () => Promise.resolve(guard.status.lastReport?.compactionId === compactionId),
+    `compaction report was not ready for ${compactionId}`,
+  );
+}
+
+async function waitForCost(guard, compactionId) {
+  await waitFor(
+    () => Promise.resolve(guard.status.lastCost?.compactionId === compactionId),
+    `compaction-cost was not written for ${compactionId}`,
+  );
+}
+
 async function withStore(fn) {
   const rootDir = await tempDir();
   const store = await MemoryStore.open({ rootDir, project: 'test-project' });
@@ -149,9 +172,11 @@ test('0.1.15 原生形态：free-form → host-basic (inferred)，成本/审计�
     const built = buildCompaction({ before: healthyMessages(), summary: FREE_FORM_SUMMARY, start: 2, end: 11 });
     const session = liveSession(built);
     runCycle(ctx, session, built);
+    await waitForReport(guard, built.compactionId);
     await flush();
     await guard.flush();
     await flush();
+    await waitForCost(guard, built.compactionId);
 
     assert.equal(guard.status.adapter.kind, 'none', '实测 kind 仍是 none（推断不改 kind）');
     assert.equal(guard.status.adapter.inference.label, 'host-basic (inferred)');
@@ -187,9 +212,11 @@ test('0.1.15 五段式：five-section → context-zip (inferred)，功能统计�
     });
     const session = liveSession(built);
     runCycle(ctx, session, built);
+    await waitForReport(guard, built.compactionId);
     await flush();
     await guard.flush();
     await flush();
+    await waitForCost(guard, built.compactionId);
 
     assert.equal(guard.status.adapter.inference.label, 'context-zip (inferred)');
     const audit = await readAudit(rootDir);
@@ -212,9 +239,11 @@ test('0.1.15 混合：同组两种形态 → mixed (unverified)，不得标 infe
     const first = buildCompaction({ before: healthyMessages(), summary: FREE_FORM_SUMMARY, start: 2, end: 11 });
     const session = liveSession(first);
     runCycle(ctx, session, first);
+    await waitForReport(guard, first.compactionId);
     await flush();
     await guard.flush();
     await flush();
+    await waitForCost(guard, first.compactionId);
 
     const second = buildCompaction({
       compactionId: 'cmp-two',
@@ -229,9 +258,11 @@ test('0.1.15 混合：同组两种形态 → mixed (unverified)，不得标 infe
     });
     session.surface.nodes = [...second.session.surface.nodes];
     runCycle(ctx, session, second);
+    await waitForReport(guard, second.compactionId);
     await flush();
     await guard.flush();
     await flush();
+    await waitForCost(guard, second.compactionId);
 
     assert.equal(guard.status.adapter.inference.kind, 'mixed');
     assert.equal(guard.status.adapter.inference.label, 'mixed (unverified)');
@@ -308,9 +339,11 @@ test('0.1.17 实测 none 不折叠：无观察 → backend/backendKind/backendLa
     const built = buildCompaction({ before: healthyMessages(), summary: '', start: 2, end: 11 });
     const session = liveSession(built);
     runCycle(ctx, session, built);
+    await waitForReport(guard, built.compactionId);
     await flush();
     await guard.flush();
     await flush();
+    await waitForCost(guard, built.compactionId);
     assert.equal(guard.status.adapter.inference.kind, 'unknown');
     const audit = await readAudit(rootDir);
     const cost = audit.find((entry) => entry.event === 'compaction-cost');
@@ -329,9 +362,11 @@ test('0.1.17 实测 unknown（未知 provider）不折叠成 none：backend/kind
     const built = buildCompaction({ before: healthyMessages(), summary: '', start: 2, end: 11 });
     const session = liveSession(built);
     runCycle(ctx, session, built);
+    await waitForReport(guard, built.compactionId);
     await flush();
     await guard.flush();
     await flush();
+    await waitForCost(guard, built.compactionId);
     const audit = await readAudit(rootDir);
     const cost = audit.find((entry) => entry.event === 'compaction-cost');
     assert.equal(cost.backend, 'unknown');
