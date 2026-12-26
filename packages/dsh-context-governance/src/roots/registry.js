@@ -260,10 +260,10 @@ export class RootRegistry {
     });
   }
 
-  #pin(sid, entry, source) {
+  #pin(sid, entry, source, viaCwdRoot = false) {
     if (sid === null) return;
     this.#pins.delete(sid);
-    this.#pins.set(sid, { entry, source });
+    this.#pins.set(sid, { entry, source, viaCwdRoot: viaCwdRoot === true });
     if (this.#pins.size > this.#pinLimit) {
       const oldest = this.#pins.keys().next().value;
       if (oldest !== undefined) this.#pins.delete(oldest);
@@ -449,6 +449,64 @@ export class RootRegistry {
     return this.#rootPresence(this.#resolveSessionRootInner(session));
   }
 
+  /**
+   * Read-only membership check for a session that is already governed.
+   * Unlike resolveSessionRoot this never pins, creates a root, marks it seen,
+   * audits, or persists. A root that was not already registered is not ours.
+   */
+  inspectManagedSession(session) {
+    try {
+      const sid = sessionIdOf(session);
+      if (sid === null) return { managed: false, status: 'no-root', reason: 'no-session-id' };
+      const pinned = this.#pins.get(sid);
+      if (pinned !== undefined && pinned !== null) {
+        // Keep the via-cwd-root qualification captured by the original
+        // resolution; a gitless non-primary cwd root remains managed after pin.
+        const managed = this.#isManaged(pinned.entry)
+          || (pinned.viaCwdRoot === true && pinned.entry?.state === 'active');
+        if (!managed) return { managed: false, status: 'unmanaged', source: pinned.source };
+        try {
+          if (fs.statSync(pinned.entry.root).isDirectory() !== true) return { managed: false, status: 'no-root', reason: 'root-missing' };
+        } catch { return { managed: false, status: 'no-root', reason: 'root-missing' }; }
+        return { managed: true, status: 'managed', source: pinned.source };
+      }
+      const parentId = parentSessionIdOf(session);
+      if (parentId !== null && parentId !== sid) {
+        const parentPin = this.#pins.get(parentId);
+        if (parentPin !== undefined && parentPin !== null) {
+          const managed = this.#isManaged(parentPin.entry);
+          if (managed) {
+            try {
+              if (fs.statSync(parentPin.entry.root).isDirectory() === true) return { managed: true, status: 'managed', source: 'parent' };
+              return { managed: false, status: 'no-root', reason: 'root-missing' };
+            } catch { return { managed: false, status: 'no-root', reason: 'root-missing' }; }
+          }
+          return { managed, status: managed ? 'managed' : 'unmanaged', source: 'parent' };
+        }
+      }
+      const cwd = sessionCwd(session);
+      if (cwd === '') return { managed: false, status: 'no-root', reason: 'cwd-missing' };
+      let root = this.#rootForCwd(cwd);
+      let viaCwdRoot = false;
+      if (root === null) {
+        root = this.#cwdRootFor(cwd);
+        viaCwdRoot = root !== null;
+      }
+      if (root === null) return { managed: false, status: 'no-root', reason: 'no-git-ancestor' };
+      const canonical = normalizeRootPath(root);
+      if (canonical === null) return { managed: false, status: 'no-root', reason: 'root-invalid' };
+      const entry = Object.values(this.#state.roots ?? {}).find((candidate) => samePath(candidate?.root, canonical));
+      if (entry === undefined) return { managed: false, status: 'no-root', reason: 'root-not-registered' };
+      let present = false;
+      try { present = fs.statSync(entry.root).isDirectory(); } catch { present = false; }
+      if (present !== true) return { managed: false, status: 'no-root', reason: 'root-missing' };
+      const managed = viaCwdRoot || this.#isManaged(entry);
+      return { managed, status: managed ? 'managed' : 'unmanaged', source: 'root' };
+    } catch {
+      return { managed: false, status: 'unknown', reason: 'inspect-failed' };
+    }
+  }
+
   #isSubagentSession(session) {
     if (this.#isOfficialSubagent !== null) {
       try { return this.#isOfficialSubagent(session) === true; } catch { return false; }
@@ -528,7 +586,7 @@ export class RootRegistry {
     if (ensured === null) {
       return { status: 'no-root', entry: null, source: null, isSubagent, cwd, reason: 'root-invalid' };
     }
-    this.#pin(sid, ensured.entry, ensured.source);
+    this.#pin(sid, ensured.entry, ensured.source, viaCwdRoot);
     // C36 ①：cwd 归属根即便不是主根也纳管（会话作用域，`.git` 不再是闸门）。
     const managed = viaCwdRoot || this.#isManaged(ensured.entry);
     if (!managed) this.#noteUnmanaged(ensured.entry);

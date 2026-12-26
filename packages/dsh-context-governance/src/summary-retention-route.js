@@ -98,6 +98,7 @@ export function createSummaryRetentionHandler({
   getRetention,
   setRetention,
   resetRetention,
+  restoreDefaults = null,
   onError = null,
   maxBytes = SUMMARY_RETENTION_MAX_BODY_BYTES,
   csrfToken = null,
@@ -156,6 +157,25 @@ export function createSummaryRetentionHandler({
     if (body === null || typeof body !== 'object' || Array.isArray(body)) {
       writeJson(res, 400, { ok: false, error: 'invalid-body' }); return;
     }
+    if (Object.hasOwn(body, 'action')) {
+      const actionKeys = Object.keys(body);
+      if (body.action !== 'reset-explicit-defaults'
+        || actionKeys.some((key) => key !== 'action' && key !== 'retry')
+        || (body.retry !== undefined && (!Array.isArray(body.retry) || body.retry.length > 10000))) {
+        writeJson(res, 400, { ok: false, error: 'invalid-fields' }); return;
+      }
+      if (typeof restoreDefaults !== 'function') {
+        writeJson(res, 503, { ok: false, error: 'recovery-unavailable' }); return;
+      }
+      try {
+        const result = await restoreDefaults(body.retry === undefined ? {} : { retry: body.retry });
+        writeJson(res, 200, result ?? { ok: false, status: 'unknown' });
+      } catch (error) {
+        fail(error);
+        writeJson(res, 500, { ok: false, status: 'unknown', error: 'internal' });
+      }
+      return;
+    }
     const sessionId = typeof body.sessionId === 'string' ? body.sessionId : '';
     if (SESSION_ID_PATTERN.test(sessionId) !== true) { writeJson(res, 400, { ok: false, error: 'invalid-session' }); return; }
     const keys = Object.keys(body);
@@ -205,11 +225,12 @@ export function mountSummaryRetentionRoute(ctx, {
   getRetention,
   setRetention,
   resetRetention,
+  restoreDefaults = null,
   onError = null,
   path = SUMMARY_RETENTION_PATH,
   csrfToken = null,
 } = {}) {
-  const handler = createSummaryRetentionHandler({ getRetention, setRetention, resetRetention, onError, csrfToken });
+  const handler = createSummaryRetentionHandler({ getRetention, setRetention, resetRetention, restoreDefaults, onError, csrfToken });
   const mount = (host) => {
     if (host === null || host === undefined || typeof host.webServer?.register !== 'function') return false;
     try {

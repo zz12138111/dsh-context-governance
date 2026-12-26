@@ -41,6 +41,7 @@ import { createSummaryStore } from './summary/index.js';
 import { attachSummaryCapture } from './summary-capture.js';
 import { createSummaryRetentionService } from './summary-retention-service.js';
 import { mountSummaryRetentionRoute } from './summary-retention-route.js';
+import { createSummaryRetentionRecovery } from './summary-retention-recovery.js';
 import { rebuildPolicyStates } from './policy-rebuild.js';
 import { createPluginPolicyStore, pluginPolicyFile } from './plugin-policy.js';
 import { createRootRoutedMemoryAudit } from './memory-audit.js';
@@ -1504,9 +1505,15 @@ let policyState = buildPolicyState(mergePluginPolicy(config), {
       },
       onError: (error) => ctx.logger?.warn?.(`[context-governance] plugin-policy write failed: ${String(error?.message ?? error)}`),
     });
+    // REQ-20261226-01：同一摘要路由承载显式 T/N 的批量恢复；枚举只读，core reset 是唯一写入。
+    const summaryRetentionRecovery = summaryRetentionService === null ? null
+      : createSummaryRetentionRecovery({ ctx, registry, retention: summaryRetentionService });
     // REQ-20261225-01：摘要保留设置路由（与 /cg set summary.* 共用同一个 service/core；无全局回落）。
     mountSummaryRetentionRoute(ctx, {
       csrfToken,
+      ...(summaryRetentionRecovery === null ? {} : {
+        restoreDefaults: (options) => summaryRetentionRecovery.restoreDefaults(options),
+      }),
       ...(summaryRetentionService === null ? {} : {
         getRetention: (sessionId) => summaryRetentionService.get(sessionId),
         setRetention: (sessionId, values, options) => summaryRetentionService.set(sessionId, values, options),

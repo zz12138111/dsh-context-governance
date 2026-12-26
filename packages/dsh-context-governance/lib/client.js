@@ -100,6 +100,7 @@ window.__ModuleLoader__.load({
      */
     const SUMMARY_RETENTION_PATH = '/context-governance/summary-retention';
     const SUMMARY_RETENTION_DEFAULTS = Object.freeze({ T: '30', N: '100' });
+    const SUMMARY_RECOVERY_ACTION = 'reset-explicit-defaults';
     const SUMMARY_LABELS = {
       zh: {
         title: '摘要保留', desc: '按当前会话单独设置：超过天数或条数的旧摘要会被清理（先到先限）。',
@@ -107,6 +108,12 @@ window.__ModuleLoader__.load({
         saved: '已保存', loading: '读取中…', saving: '保存中…', unavailable: '无当前会话：摘要保留不可用（不会退化为全局写入）',
         readFailed: '读取失败', retry: '重试', invalidT: '保留天数须为规范正整数', invalidN: '保留条数须为规范正整数',
         partial: '保留值已保存，但清理未完成；值不会回滚，将在下次触碰时重新评估。', unknown: '提交结果未知；请重新读取，勿假定旧值仍有效。', notSaved: '保存失败，原值未改。', generic: '操作失败',
+        scope: '仅本会话', summarySession: '本会话摘要保留（天数／条数）', defaults: '本会话恢复默认',
+        allReset: '全部恢复默认', allConfirm: '将影响所有单独改过摘要保留设置的会话（含未打开的旧会话），恢复为 30 天／100 条；按新值超出保留范围的摘要会立即清理且不可撤销。仅恢复摘要保留设置。',
+        allCancel: '取消', allConfirmYes: '确认恢复', allWorking: '正在恢复…', allSuccess: '已全部恢复为默认。', allNone: '没有需要恢复的单独摘要设置。',
+        allPartial: '部分已恢复，仍有会话未恢复，可重试', allPartialUnknown: '部分已恢复，仍有会话结果未确认，可重试',
+        allFailed: '尚未恢复，可重试', allUnknown: '恢复结果未确认，可重试', allRetry: '重试未恢复的会话',
+        failedLabel: '未恢复：', unknownLabel: '未确认：',
       },
       en: {
         title: 'Summary retention', desc: 'Per current session: summaries older than the day limit or beyond the count limit are cleaned up.',
@@ -114,6 +121,12 @@ window.__ModuleLoader__.load({
         saved: 'Saved', loading: 'Loading…', saving: 'Saving…', unavailable: 'No current session: summary retention unavailable (never falls back to global)',
         readFailed: 'Read failed', retry: 'Retry', invalidT: 'Retain days must be a canonical positive integer', invalidN: 'Retain count must be a canonical positive integer',
         partial: 'Retention was saved, but cleanup did not finish; it is not rolled back and will be re-evaluated on next touch.', unknown: 'Commit outcome unknown; reload and verify instead of assuming the old value remains.', notSaved: 'Save failed; previous value unchanged.', generic: 'Operation failed',
+        scope: 'This session only', summarySession: 'This session summary retention (days / entries)', defaults: 'Restore session defaults',
+        allReset: 'Restore all defaults', allConfirm: 'This affects every session with separately changed summary retention (including old unopened sessions), restoring 30 days / 100 entries. Summaries beyond the new limits are deleted immediately and cannot be undone. Only summary retention is reset.',
+        allCancel: 'Cancel', allConfirmYes: 'Confirm restore', allWorking: 'Restoring…', allSuccess: 'All restored to defaults.', allNone: 'No separately changed summary retention settings to restore.',
+        allPartial: 'Partly restored; some sessions are not restored and can be retried', allPartialUnknown: 'Partly restored; some sessions are unconfirmed and can be retried',
+        allFailed: 'Not restored yet; retry is available', allUnknown: 'Restore outcome unconfirmed; retry is available', allRetry: 'Retry unresolved sessions',
+        failedLabel: 'Not restored:', unknownLabel: 'Unconfirmed:',
       },
     };
     const pickSummaryLabels = (ctx) => ((ctx?.locale?.language ?? 'zh').startsWith('zh') ? SUMMARY_LABELS.zh : SUMMARY_LABELS.en);
@@ -188,6 +201,46 @@ window.__ModuleLoader__.load({
       } catch (failure) {
         return { ok: false, error: String(failure?.message ?? failure), requestSent: true };
       }
+    };
+    /** REQ-20261226-01: same authenticated route, same-page explicit retry IDs only. */
+    const postSummaryRecovery = async ({ retry = null, fetchImpl = globalThis.fetch } = {}) => {
+      if (typeof fetchImpl !== 'function') return { ok: false, status: 'unknown', error: 'no-fetch' };
+      if (csrfToken === null) { try { await fetchSnapshot(fetchImpl, { scope: 'global' }); } catch { /* server checks proof */ } }
+      try {
+        const response = await fetchImpl(SUMMARY_RETENTION_PATH, {
+          method: 'POST', headers: writeHeaders(),
+          body: JSON.stringify(retry === null ? { action: SUMMARY_RECOVERY_ACTION } : { action: SUMMARY_RECOVERY_ACTION, retry }),
+        });
+        let body = null;
+        try { body = await response.json(); } catch { body = null; }
+        if (response && response.ok === true && body !== null && typeof body === 'object') return body;
+        return { ok: false, status: 'unknown', error: typeof body?.error === 'string' ? body.error : (response ? `HTTP ${response.status}` : 'no-response') };
+      } catch (failure) {
+        return { ok: false, status: 'unknown', error: String(failure?.message ?? failure) };
+      }
+    };
+    /** Only core-confirmed defaults count as success; explicit names only for failed/unconfirmed. */
+    const summaryRecoveryFeedback = (body, labels) => {
+      const entries = (items) => (Array.isArray(items) ? items.filter((item) => typeof item?.sessionId === 'string')
+        .map((item) => ({ sessionId: item.sessionId, name: typeof item?.name === 'string' && item.name !== '' ? item.name : item.sessionId })) : []);
+      const failed = entries(body?.failed);
+      const unconfirmed = entries(body?.unconfirmed);
+      const unresolved = [...failed, ...unconfirmed.filter((item) => !failed.some((other) => other.sessionId === item.sessionId))];
+      const status = body?.status;
+      if (status === 'success' && body?.ok === true) return { text: labels.allSuccess, tone: 'saved', failed: [], unconfirmed: [], unresolved, retry: null };
+      if (status === 'none' && body?.ok === true) return { text: labels.allNone, tone: 'saved', failed: [], unconfirmed: [], unresolved, retry: null };
+      if ((status === 'partial' || status === 'partial-unconfirmed') && body?.confirmed === true) {
+        const lead = status === 'partial' ? labels.allPartial : labels.allPartialUnknown;
+        const detail = (failed.length > 0 ? `${labels.failedLabel}${failed.map((item) => item.name).join('、')}` : '')
+          + (unconfirmed.length > 0 ? `${failed.length > 0 ? '；' : ''}${labels.unknownLabel}${unconfirmed.map((item) => item.name).join('、')}` : '');
+        return { text: `${lead}${detail}`, tone: 'error', failed, unconfirmed, unresolved, retry: unresolved.map((item) => item.sessionId) };
+      }
+      if (status === 'failed') {
+        const detail = (failed.length > 0 ? `${labels.failedLabel}${failed.map((item) => item.name).join('、')}` : '')
+          + (unconfirmed.length > 0 ? `${failed.length > 0 ? '；' : ''}${labels.unknownLabel}${unconfirmed.map((item) => item.name).join('、')}` : '');
+        return { text: `${labels.allFailed}${detail}`, tone: 'error', failed, unconfirmed, unresolved, retry: unresolved.map((item) => item.sessionId) };
+      }
+      return { text: `${labels.allUnknown}${unresolved.length > 0 ? `${labels.unknownLabel}${unresolved.map((item) => item.name).join('、')}` : ''}`, tone: 'error', failed, unconfirmed, unresolved, retry: unresolved.length > 0 ? unresolved.map((item) => item.sessionId) : null };
     };
     /**
      * C32：来源层的用户可见标签（唯一映射、禁别名）。与 `src/ui-labels.js` 同字面，
@@ -269,14 +322,14 @@ window.__ModuleLoader__.load({
      * @returns {{x:number, y:number, left:number, top:number, width:number, height:number,
      *   placement:'up'|'down'}}
      */
-    const computePopoverRect = ({ chip = {}, panel = {}, viewport = {}, input = null } = {}) => {
+    const computePopoverRect = ({ chip = {}, panel = {}, viewport = {}, input = null, maxHeight = 260, maxWidth = 360 } = {}) => {
       const EDGE = 8;
       const GAP = 16;        // 与 chip 的间距（下弹时贴 chip 下沿 + 16）
       const INPUT_GAP = 4;   // 输入框硬线间距
       const viewportWidth = Number(viewport.width ?? 0) || 1024;
       const viewportHeight = Number(viewport.height ?? 0) || 768;
-      const width = Math.max(120, Math.min(Number(panel.width ?? 320), 360, viewportWidth - 2 * EDGE));
-      const wanted = Math.max(80, Math.min(Number(panel.height ?? 240), 260));
+      const width = Math.max(120, Math.min(Number(panel.width ?? 320), maxWidth, viewportWidth - 2 * EDGE));
+      const wanted = Math.max(80, Math.min(Number(panel.height ?? 240), maxHeight));
       const chipX = Number(chip.x ?? 0);
       const chipY = Number(chip.y ?? 0);
       const chipW = Number(chip.width ?? 0);
@@ -810,6 +863,9 @@ window.__ModuleLoader__.load({
       const [lastAction, setLastAction] = react.useState(null);
       // C40：技术细节默认收起（主视图只三行短句），一键展开。
       const [showDetail, setShowDetail] = react.useState(false);
+      const [retention, setRetention] = react.useState({ T: '', N: '', phase: 'loading', tone: '', message: '' });
+      const retentionEpochRef = react.useRef(0);
+      const retentionSavingRef = react.useRef(false);
       const inputRef = react.useRef(null);
       const dialogRef = react.useRef(null);
       const bodyRef = react.useRef(null);
@@ -821,6 +877,25 @@ window.__ModuleLoader__.load({
         lastSessionRef.current = sessionId;
         if (previous !== sessionId && open === true) store.set({ open: false });
       }, [sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
+      react.useEffect(() => {
+        if (!open) return undefined;
+        let alive = true;
+        retentionSavingRef.current = false;
+        if (typeof sessionId !== 'string' || sessionId === '') {
+          retentionEpochRef.current += 1;
+          setRetention({ T: '', N: '', phase: 'unavailable', tone: '', message: '' });
+          return undefined;
+        }
+        const epoch = retentionEpochRef.current + 1;
+        retentionEpochRef.current = epoch;
+        setRetention({ T: '', N: '', phase: 'loading', tone: '', message: '' });
+        readSummaryRetention({ sessionId }).then((result) => {
+          if (!alive || retentionEpochRef.current !== epoch) return;
+          if (result.ok === true) setRetention({ T: result.T, N: result.N, phase: 'idle', tone: '', message: '' });
+          else setRetention({ T: '', N: '', phase: 'error', tone: 'error', message: summaryErrorText(result, pickSummaryLabels(ctx)) });
+        });
+        return () => { alive = false; };
+      }, [open, sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
       react.useEffect(() => store.subscribe((next) => { setView(next.snapshot); setOpen(next.open); }), [store]);
       // U1/U7：打开即聚焦并全选；重开回到当前生效值（不保留草稿）。
       react.useEffect(() => {
@@ -913,8 +988,8 @@ window.__ModuleLoader__.load({
         const lines = compactBubbleLines(view ?? null, { lastAction });
         // B10：第一趟也走统一算法（不带旧的 96+行数*22+64 猜测式）：footer 先按上限 88 估，
         // 第二趟再用实测覆盖。
-        const desired = computePopoverHeight({ bodyScroll: 0, footerHeight: 88, chrome: 44 });
-        setLayout(computePopoverRect({ chip: chipRect, panel: { width: 320, height: desired }, viewport, input: inputRect }));
+        const desired = computePopoverHeight({ bodyScroll: 0, footerHeight: 150, chrome: 44, maxHeight: 520 });
+        setLayout(computePopoverRect({ chip: chipRect, panel: { width: 360, height: desired }, viewport, input: inputRect, maxWidth: 420, maxHeight: 520 }));
       }, [open, lastAction, view?.at, view?.source]);
       /**
        * B6 第二趟：`position: fixed` 的包含块可能不是视口（祖先有 transform/filter/contain），
@@ -978,9 +1053,9 @@ window.__ModuleLoader__.load({
             }
           } catch { /* 拿不到 computed 就用兜底 */ }
           // B9：走带**下限**的统一算法（内容区 96 保底 + footer + chrome），避免内容少时裁掉 footer。
-          const floor = computeBodyFloor({ footerHeight, chrome });
+          const floor = computeBodyFloor({ footerHeight, chrome, maxHeight: 520 });
           setBodyMin((prev) => (prev === floor ? prev : floor));
-          const desired = computePopoverHeight({ bodyScroll, footerHeight, chrome });
+          const desired = computePopoverHeight({ bodyScroll, footerHeight, chrome, maxHeight: 520 });
           if (Math.abs(desired - layout.height) <= 1) return;
           const chip = chipRectRef.current;
           const viewport = viewportRef.current;
@@ -990,11 +1065,42 @@ window.__ModuleLoader__.load({
             panel: { width: prev.width, height: desired },
             viewport,
             input: composerRectRef.current,
+            maxWidth: 420,
+            maxHeight: 520,
           })));
         } catch { /* 量不到就用第一趟几何 */ }
       }, [open, showDetail, layout?.height, view?.at, lastAction]);
       if (!open) return null;
       const model = bubbleView(view ?? null, { lastAction });
+      const sLabels = pickSummaryLabels(ctx);
+      const validT = isCanonicalPositiveDecimal(retention.T);
+      const validN = isCanonicalPositiveDecimal(retention.N);
+      const canEditRetention = retention.phase === 'idle';
+      const submitRetention = async (reset) => {
+        if (canEditRetention !== true || retentionSavingRef.current === true || typeof sessionId !== 'string') return;
+        if (reset !== true) {
+          const checked = validateSummaryRetention(retention.T, retention.N);
+          if (checked.ok !== true) {
+            setRetention((prev) => ({ ...prev, tone: 'error', message: checked.error === 'invalid-T' ? sLabels.invalidT : sLabels.invalidN }));
+            return;
+          }
+        }
+        const target = sessionId;
+        const epoch = retentionEpochRef.current;
+        retentionSavingRef.current = true;
+        setRetention((prev) => ({ ...prev, phase: 'saving', tone: '', message: '' }));
+        try {
+          const result = await postSummaryRetention({ sessionId: target, T: retention.T, N: retention.N, reset, fetchImpl: globalThis.fetch });
+          if (retentionEpochRef.current !== epoch || lastSessionRef.current !== target) return;
+          if (result.ok === true) {
+            setRetention({ T: result.T, N: result.N, phase: 'idle', tone: 'saved', message: reset ? sLabels.defaults : sLabels.saved });
+            return;
+          }
+          setRetention((prev) => ({ ...prev, phase: 'idle', tone: 'error', message: summaryErrorText(result, sLabels) }));
+        } finally {
+          if (retentionEpochRef.current === epoch) retentionSavingRef.current = false;
+        }
+      };
       // B6：portal 后 wrapper 负责定位（fixed 相对视口），只让面板吃指针事件。
       const popoverStyle = layout === null
         ? { ...S.dialog, visibility: 'hidden' }
@@ -1082,6 +1188,29 @@ window.__ModuleLoader__.load({
           h('div', { key: 'detail', 'data-role': 'detail', style: showDetail ? undefined : { display: 'none' } },
             ...renderBubbleDetail(view ?? {}, labels, { entry: 'session', lastAction }).split('\n').map((line, index) => h('div', { key: `detail${index}`, style: S.metaLine }, line))),
           h('button', { key: 'detail-toggle', type: 'button', className: 'cg-detail-toggle', style: { ...S.button, flexShrink: 0 }, onClick: () => setShowDetail(showDetail !== true) }, showDetail === true ? labels.hideDetail : labels.detail),
+          h('div', { key: 'summary-retention', 'data-role': 'summary-retention', style: { borderTop: '1px solid var(--dsh-border, #444)', paddingTop: 8, display: 'flex', flexDirection: 'column', gap: 6, flexShrink: 0 } },
+            h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 8 } },
+              h('span', { style: S.title }, sLabels.title),
+              h('span', { style: S.metaLine }, sLabels.scope)),
+            h('div', { style: { ...S.row, flexWrap: 'wrap' } },
+              h('label', { style: { ...S.metaLine, display: 'flex', alignItems: 'center', gap: 4, flex: '1 1 auto' } }, sLabels.ttl,
+                h('input', {
+                  type: 'text', inputMode: 'numeric', value: retention.T, 'aria-label': sLabels.ttl,
+                  disabled: !canEditRetention, 'aria-invalid': validT ? 'false' : 'true',
+                  style: validT ? { ...S.input, minWidth: 0, flex: '1 1 60px' } : { ...S.input, ...S.inputError, minWidth: 0, flex: '1 1 60px' },
+                  onChange: (event) => setRetention((prev) => ({ ...prev, T: event.target.value, tone: '', message: '' })),
+                })),
+              h('label', { style: { ...S.metaLine, display: 'flex', alignItems: 'center', gap: 4, flex: '1 1 auto' } }, sLabels.count,
+                h('input', {
+                  type: 'text', inputMode: 'numeric', value: retention.N, 'aria-label': sLabels.count,
+                  disabled: !canEditRetention, 'aria-invalid': validN ? 'false' : 'true',
+                  style: validN ? { ...S.input, minWidth: 0, flex: '1 1 60px' } : { ...S.input, ...S.inputError, minWidth: 0, flex: '1 1 60px' },
+                  onChange: (event) => setRetention((prev) => ({ ...prev, N: event.target.value, tone: '', message: '' })),
+                }))),
+            h('div', { style: S.actions },
+              h('button', { type: 'button', style: S.button, disabled: !canEditRetention, onClick: () => submitRetention(true) }, sLabels.defaults),
+              h('button', { type: 'button', style: S.buttonPrimary, disabled: !canEditRetention || !validT || !validN, onClick: () => submitRetention(false) }, retention.phase === 'saving' ? sLabels.saving : sLabels.save)),
+            h('div', { role: 'alert', 'aria-live': 'polite', style: retention.tone === 'error' ? S.error : S.metaLine }, retention.message === '' ? (retention.phase === 'loading' ? sLabels.loading : '') : retention.message)),
           sessionId === null ? h('div', { style: S.error }, labels.noSession ?? LABELS.zh.noSession) : null,
           h('div', { role: 'alert', 'aria-live': 'polite', style: { ...S.error, flexShrink: 0 } }, error),
         ),
@@ -1241,6 +1370,45 @@ window.__ModuleLoader__.load({
       return h(SummaryRetentionBody, { labels, useSessions });
     };
 
+    /** REQ-20261226-01: settings-page batch reset; one ordinary in-app confirmation. */
+    const AllRetentionReset = ({ pluginCtx = null } = {}) => {
+      const labels = pickSummaryLabels(pluginCtx);
+      const [confirming, setConfirming] = react.useState(false);
+      const [working, setWorking] = react.useState(false);
+      const [feedback, setFeedback] = react.useState(null);
+      const busyRef = react.useRef(false);
+      const ask = () => { if (!busyRef.current) setConfirming(true); };
+      const cancel = () => { if (!busyRef.current) setConfirming(false); };
+      const run = async () => {
+        if (busyRef.current) return;
+        busyRef.current = true;
+        setConfirming(false);
+        setWorking(true);
+        setFeedback(null);
+        try {
+          const retry = feedback?.retry ?? null;
+          const body = await postSummaryRecovery({ retry, fetchImpl: globalThis.fetch });
+          const next = summaryRecoveryFeedback(body, labels);
+          // A retry result supersedes the previous failure names. If transport
+          // gives no result, we cannot know which IDs failed (do not invent any).
+          setFeedback(next);
+          setWorking(false);
+        } catch {
+          setFeedback({ text: labels.allUnknown, tone: 'error', failed: [], unconfirmed: [], unresolved: [], retry: null });
+          setWorking(false);
+        } finally { busyRef.current = false; }
+      };
+      return h('div', { 'data-role': 'summary-recovery', style: { borderTop: '1px solid var(--dsh-border, #444)', paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 8 } },
+        h('div', { style: S.actions },
+          h('button', { type: 'button', style: S.button, onClick: ask, disabled: working || confirming }, working ? labels.allWorking : labels.allReset)),
+        confirming ? h('div', { role: 'alertdialog', 'aria-label': labels.allReset, style: { ...S.dialog, width: 'auto', boxShadow: 'none' } },
+          h('div', { style: S.metaLine }, labels.allConfirm),
+          h('div', { style: S.actions },
+            h('button', { type: 'button', style: S.button, onClick: cancel }, labels.allCancel),
+            h('button', { type: 'button', style: S.buttonPrimary, onClick: run }, labels.allConfirmYes))) : null,
+        feedback ? h('div', { role: 'status', 'aria-live': 'polite', style: feedback.tone === 'error' ? S.error : S.metaLine }, feedback.text) : null);
+    };
+
     /** 设置页卡片：**只写全局 plugin 层**（C11③/C28），与气泡的会话级写入明确分开。 */
     const createSettingsCard = (state, store, pluginCtx = null) => (props) => {
       const ctx = pluginCtx ?? props?.ctx ?? props;
@@ -1284,8 +1452,7 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', style: S.button, onClick: () => setDraft(String(defaultPercentFor(view ?? null))) }, `${labels.restore} ${model.defaultPercent}%`),
           h('button', { type: 'button', style: S.buttonPrimary, onClick: save, disabled: !model.canSave }, saved ? labels.saved : (labels.saveGlobal ?? labels.save)),
         ),
-        // 摘要保留独立面板：用宿主 root scope 的 useSessions 绑定当前主视图会话；旧全局阈值控件保持不动。
-        h(SummaryRetentionPanel, { pluginCtx: ctx, useSessions: props?.useSessions ?? null }));
+        h(AllRetentionReset, { pluginCtx: ctx }));
     };
 
     const inject = ['slots', 'locale', 'configForms'];
@@ -1405,16 +1572,11 @@ window.__ModuleLoader__.load({
       summaryErrorText,
       readSummaryRetention,
       postSummaryRetention,
+      postSummaryRecovery,
+      summaryRecoveryFeedback,
+      AllRetentionReset,
       SummaryRetentionPanel,
       SummaryRetentionBody,
     };
   },
 });
-
-
-
-
-
-
-
-
