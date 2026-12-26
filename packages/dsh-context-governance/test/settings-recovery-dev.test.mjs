@@ -332,6 +332,44 @@ test('feedback: partial text names failures and unconfirmed; failure/unknown nev
   assert.match(mixed.text, /名称-a/);
   assert.match(mixed.text, /未确认：名称-b/);
   assert.deepEqual(mixed.retry, ['a', 'b']);
+  const confirmedWithUnconfirmed = client.summaryRecoveryFeedback({ ok: false, status: 'partial-unconfirmed', confirmed: true, unconfirmed: entries(['b']) }, labels);
+  assert.match(confirmedWithUnconfirmed.text, /已确认成功的会话已恢复；仍有会话结果未确认，可重试/);
+  assert.match(confirmedWithUnconfirmed.text, /未确认：名称-b/);
+  assert.doesNotMatch(confirmedWithUnconfirmed.text, /部分已恢复|部分成功|全部失败|全部成功|未恢复：/);
+  assert.deepEqual(confirmedWithUnconfirmed.failed, []);
+  assert.deepEqual(confirmedWithUnconfirmed.retry, ['b']);
+  const confirmedWithUnconfirmedEn = client.summaryRecoveryFeedback({ ok: false, status: 'partial-unconfirmed', confirmed: true, unconfirmed: entries(['b']) }, client.SUMMARY_LABELS.en);
+  assert.doesNotMatch(confirmedWithUnconfirmedEn.text, /Partly restored|partly|failed/i);
+  assert.match(confirmedWithUnconfirmedEn.text, /unconfirmed.*retried/i);
+  await withTemp(async (root) => {
+    const store = createSummaryStore({ rootDir: path.join(root, 'summary') });
+    const retention = createSummaryRetentionService({ store });
+    for (const id of ['real-good', 'real-unknown']) await retention.set(id, { T: '7' });
+    const records = [record(root, 'real-good'), record(root, 'real-unknown')];
+    const query = { ...plainQuery(records), observeSession: async (id) => {
+      const base = await plainQuery(records).observeSession(id);
+      base.data = { id };
+      return base;
+    } };
+    const ctx = { get: (name) => name === 'sessionQuery' ? query : name === 'sessionProjections' ? { getProjections: (data) => {
+      if (data?.id === 'real-unknown') return { asOfSeq: 0, values: {}, error: new Error('synthetic-unknown') };
+      return { asOfSeq: 0, values: { subagent: null }, meta: {} };
+    } } : undefined };
+    const actual = await createSummaryRetentionRecovery({ ctx, registry: { inspectManagedSession: () => ({ managed: true, status: 'managed' }) }, retention }).restoreDefaults();
+    assert.equal(actual.status, 'partial-unconfirmed');
+    assert.equal(actual.confirmed, true);
+    assert.equal(actual.failed, undefined);
+    assert.deepEqual(actual.unconfirmed.map((item) => item.sessionId), ['real-unknown']);
+    assert.equal((await retention.get('real-good')).explicitT, false);
+    assert.equal((await retention.get('real-unknown')).explicitT, true);
+    const mapped = client.summaryRecoveryFeedback(actual, labels);
+    assert.match(mapped.text, /已确认成功的会话已恢复；仍有会话结果未确认，可重试/);
+    assert.match(mapped.text, /未确认：real-unknown/);
+    assert.doesNotMatch(mapped.text, /部分已恢复|未恢复：|real-good/);
+    assert.deepEqual(mapped.failed, []);
+    assert.deepEqual(mapped.retry, ['real-unknown']);
+    assert.doesNotMatch(client.summaryRecoveryFeedback(actual, client.SUMMARY_LABELS.en).text, /Partly restored|partly|failed/i);
+  });
   const failed = client.summaryRecoveryFeedback({ ok: false, status: 'failed', confirmed: false, failed: entries(['a']), unconfirmed: entries(['b']) }, labels);
   assert.match(failed.text, /尚未恢复，可重试/);
   assert.doesNotMatch(failed.text, /部分已恢复/);
