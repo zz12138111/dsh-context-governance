@@ -305,7 +305,14 @@ test('S4-A 自动压缩：保护写入与记忆保留（5 类可主动查），�
       assert.equal(store.get(entry.id), null);
       assert.equal(queryAll(store, { ids: [entry.id] }).length, 0, `S4-A：${entry.id} 不是可查询普通条`);
     }
-    assert.equal(guard.status.lastReport.protectedEntries.length, 3, '报告只回显本周期证据 IDs');
+    // FIVE_SECTION 摘要自身已让三项 pass：三 kind 证据仍可用（上列 coverage 断言），
+    // 但原谓词不消费它们改判，报告的 consumed 回显应为 0，checks 不得伪称证据覆盖。
+    assert.equal(committed.coverage.materializedIds.length, 3, '三 kind 证据真实可用');
+    assert.deepEqual(guard.status.lastReport.protectedEntries, [], '摘要自足的三项不算实际 consumed');
+    assert.equal(guard.status.lastReport.checks.some((item) => item.coveredByProtection !== undefined), false,
+      '摘要 pass 不是证据改判');
+    assert.equal((await readAudit(store)).some((entry) => entry.event === 'protection-covered'), false,
+      '没有实际改判时不得写 protection-covered');
     assert.equal(guard.status.stats.protectionWrites, 1);
     guard.stop();
   });

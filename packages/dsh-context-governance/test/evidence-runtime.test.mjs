@@ -67,6 +67,17 @@ function tightCompaction(compactionId = 'evidence-cycle-1', offsets = {}) {
   });
 }
 
+/** 摘要自足 batch-list，但 latest-user/rollback-point 仍需证据；独立复核探针同形夹具。 */
+function batchSummaryCompaction(compactionId) {
+  const messages = healthyMessages();
+  return buildCompaction({
+    compactionId,
+    before: [messages[0], agentInstructions(1), skillCatalog(2), ...messages.slice(3)],
+    summary: '批次 511/958 项完成。只记进度。',
+    start: 0, end: 13,
+  });
+}
+
 async function fixture(t, options = {}) {
   const root = await tempDir('cg-evidence-runtime-');
   const memoryRoot = path.join(root, 'memory', 'governance');
@@ -342,6 +353,282 @@ test('本周期证据缺 kind 仍 fail；同周期重复 commit 不 extend expir
   assert.equal(f.store.allEntries().length, 0, '部分证据不写普通条');
   const later = await evidence.commitChecklist({ ...identity, kinds: ['latest-user'] });
   assert.deepEqual(later.materializedIds, first.materializedIds, '已签发 ID 幂等');
+  f.guard.stop();
+});
+
+test('BUG-2026-12-26-01：报告 protectedEntries 与 loss.entries 只统计当前被消费的 coverage；历史写入不改', async (t) => {
+  const kindsOfNames = { 'latest-user-message': 'latest-user', 'batch-list': 'batch', 'rollback-point': 'rollback' };
+  const rowOf = (rows, event, id) => rows.find((row) => row.event === event && row.compactionId === id);
+  for (const mode of ['normal', 'partial-latest', 'partial-other', 'missing', 'corrupt',
+    'invalid-expires-at', 'rewrite-duplicate-kind', 'retired']) {
+    const f = await fixture(t);
+    const built = tightCompaction(`evidence-bug01-${mode}`);
+    const session = makeSession(built);
+    const identity = { sessionId: session.id, compactionId: built.compactionId };
+    f.guard.start();
+    const evidence = new ProtectionEvidenceStore({ rootDir: f.evidenceRoot });
+    f.emit(session, eventOf(built, 'compaction/start'));
+    f.emit(session, eventOf(built, 'compaction/summary'));
+    await f.guard.flush();
+    const file = evidence.manifestPath(identity);
+    const original = await evidence.coverageFor(identity);
+    assert.equal(original.ok, true, `${mode}: real pre-summary write committed three kinds`);
+    const writtenIds = original.coverage.materializedIds;
+    assert.equal(writtenIds.length, 3);
+    const originalEntries = original.coverage.entries;
+    const raw = JSON.parse(await fs.readFile(file, 'utf8'));
+
+    if (mode === 'partial-latest') {
+      raw.payload.entries = raw.payload.entries.filter((entry) => entry.kind === 'latest-user');
+      await rewriteEvidenceEnvelope(evidence, identity, raw);
+    } else if (mode === 'partial-other') {
+      raw.payload.entries = raw.payload.entries.filter((entry) => entry.kind !== 'latest-user');
+      await rewriteEvidenceEnvelope(evidence, identity, raw);
+    } else if (mode === 'corrupt') {
+      await fs.writeFile(file, '{"format":"broken"}');
+    } else if (mode === 'invalid-expires-at') {
+      raw.payload.expiresAt = 1;
+      await rewriteEvidenceEnvelope(evidence, identity, raw);
+    } else if (mode === 'rewrite-duplicate-kind') {
+      raw.payload.entries = raw.payload.entries.map((entry) => ({ ...entry, kind: 'batch' }));
+      await rewriteEvidenceEnvelope(evidence, identity, raw);
+    } else if (mode === 'missing') {
+      await fs.rm(file);
+    } else if (mode === 'retired') {
+      raw.payload.state = 'retired';
+      raw.payload.entries = [];
+      raw.payload.retiredAt = raw.payload.committedAt + 1;
+      await rewriteEvidenceEnvelope(evidence, identity, raw);
+    }
+    const rejectedRead = { missing: 'NOT_FOUND', corrupt: 'INVALID_FORMAT', 'invalid-expires-at': 'INVALID_PAYLOAD',
+      'rewrite-duplicate-kind': 'INVALID_PAYLOAD', retired: 'RETIRED' }[mode];
+    if (rejectedRead !== undefined) {
+      const readRejected = await evidence.coverageFor(identity);
+      assert.equal(readRejected.ok, false, `${mode}: malformed manifest is rejected by the real store`);
+      assert.equal(readRejected.code, rejectedRead,
+        `${mode}: this fixture is a malformed-payload rejection, not a claim of real clock expiry or wrong-kind coverage`);
+    }
+
+    f.emit(session, checkpointOf(built));
+    session.surface.nodes = [...built.postSurface];
+    f.emit(session, eventOf(built, 'compaction/end'));
+    await f.settle();
+    const report = f.guard.status.lastReport;
+    const rows = f.auditRows();
+    const loss = rowOf(rows, 'compaction-loss', built.compactionId);
+    const covered = report.checks.filter((item) => kindsOfNames[item.name]);
+    const consumedIds = covered.filter((item) => typeof item.coveredByProtection === 'string')
+      .map((item) => item.coveredByProtection);
+    const write = rowOf(rows, 'protection-write', built.compactionId);
+    const coveredAudit = rowOf(rows, 'protection-covered', built.compactionId);
+
+    if (mode === 'normal') {
+      assert.equal(report.ok, true);
+      assert.equal(report.protection, 'ok');
+      assert.deepEqual(report.protectedEntries, writtenIds);
+      assert.deepEqual([...consumedIds].sort(), [...writtenIds].sort());
+      assert.equal(loss, undefined, 'all three kinds covered: no loss audit');
+    } else if (mode === 'partial-latest' || mode === 'partial-other') {
+      const expectedIds = originalEntries.filter((entry) => (mode === 'partial-latest'
+        ? entry.kind === 'latest-user' : entry.kind !== 'latest-user')).map((entry) => entry.id);
+      const readBack = await evidence.coverageFor(identity);
+      assert.equal(readBack.ok, true, `${mode}: CRC-valid partial manifest is still readable`);
+      assert.deepEqual(readBack.coverage.materializedIds, expectedIds);
+      assert.equal(report.ok, false);
+      assert.equal(report.protection, 'failed');
+      const expectedFailures = mode === 'partial-latest' ? ['batch-list', 'rollback-point'] : ['latest-user-message'];
+      assert.deepEqual(report.failures.map((item) => item.name), expectedFailures);
+      assert.deepEqual(report.protectedEntries, expectedIds);
+      assert.deepEqual(consumedIds, expectedIds);
+      assert.equal(loss.entries, expectedIds.length,
+        'loss entries are the currently consumed coverage set, not the write snapshot');
+      assert.deepEqual(loss.failures, expectedFailures, 'original predicate failures remain unchanged');
+      assert.deepEqual(coveredAudit.ids, expectedIds);
+      assert.deepEqual(coveredAudit.names, covered.filter((item) => item.coveredByProtection !== undefined)
+        .map((item) => item.name));
+    } else {
+      assert.equal(report.ok, false, `${mode}: must stay fail-closed`);
+      assert.equal(report.protection, 'unavailable', `${mode}: no verified current coverage`);
+      assert.equal(coveredAudit, undefined, `${mode}: no actual coverage reclassification audit`);
+      assert.deepEqual(report.protectedEntries, [], `${mode}: no stale write IDs in report`);
+      assert.equal(consumedIds.length, 0);
+      assert.equal(loss.entries, 0, `${mode}: loss entries must not count the stale write snapshot`);
+      assert.equal(loss.failures.length, 3, `${mode}: original predicate failures remain visible`);
+    }
+    assert.deepEqual(write.ids, writtenIds, `${mode}: historical protection-write keeps its original IDs`);
+    assert.equal(write.count, 3);
+    assert.deepEqual(report.protectedEntries, consumedIds,
+      `${mode}: the report/list is the current predicate-consumed coverage set`);
+    assert.deepEqual(f.guard.reports().at(-1), report, `${mode}: stored report is the same snapshot`);
+    assert.equal(JSON.stringify(rows).includes('阶段决定继续推进'), false, `${mode}: no summary body in audit`);
+    assert.deepEqual(f.guard.status.lastReport, report, `${mode}: lastReport is the returned report`);
+    f.guard.stop();
+  }
+});
+
+test('BUG-2026-12-26-01：摘要自身全通过时实际 consumed 为0；证据仍可用、写历史3、报告和审计不伪称覆盖', async (t) => {
+  for (const mode of ['all-three', 'partial-latest']) {
+    const f = await fixture(t);
+    const built = buildCompaction({
+      compactionId: `evidence-bug01-five-${mode}`, before: healthyMessages(),
+      summary: FIVE_SECTION_SUMMARY, start: 2, end: 11,
+    });
+    const session = makeSession(built);
+    const identity = { sessionId: session.id, compactionId: built.compactionId };
+    f.guard.start();
+    f.emit(session, eventOf(built, 'compaction/start'));
+    f.emit(session, eventOf(built, 'compaction/summary'));
+    await f.guard.flush();
+    const evidence = new ProtectionEvidenceStore({ rootDir: f.evidenceRoot });
+    const original = await evidence.coverageFor(identity);
+    assert.equal(original.ok, true);
+    assert.deepEqual(original.coverage.entries.map((entry) => entry.kind), ['latest-user', 'batch', 'rollback']);
+    const writtenIds = original.coverage.materializedIds;
+    if (mode === 'partial-latest') {
+      const raw = JSON.parse(await fs.readFile(evidence.manifestPath(identity), 'utf8'));
+      raw.payload.entries = raw.payload.entries.filter((entry) => entry.kind === 'latest-user');
+      await rewriteEvidenceEnvelope(evidence, identity, raw);
+    }
+    const readBack = await evidence.coverageFor(identity);
+    assert.equal(readBack.ok, true);
+    assert.equal(readBack.coverage.materializedIds.length, mode === 'all-three' ? 3 : 1,
+      'available evidence stays real and differs from actual consumed count');
+    f.emit(session, checkpointOf(built));
+    session.surface.nodes = [...built.postSurface];
+    f.emit(session, eventOf(built, 'compaction/end'));
+    await f.settle();
+    const report = f.guard.status.lastReport;
+    const rows = f.auditRows();
+    assert.equal(report.ok, true, 'summary itself still passes');
+    assert.equal(report.protection, 'ok');
+    assert.deepEqual(report.failures, []);
+    for (const name of ['latest-user-message', 'batch-list', 'rollback-point', 'rule-injection']) {
+      assert.equal(report.checks.find((item) => item.name === name).status, 'pass', `${mode}: ${name} summary pass`);
+      assert.equal(report.checks.find((item) => item.name === name).coveredByProtection, undefined,
+        `${name}: summary pass is not mislabeled as evidence coverage`);
+    }
+    assert.deepEqual(report.protectedEntries, [], `${mode}: nothing was actually reclassified by coverage`);
+    assert.equal(f.auditRows().some((row) => row.event === 'compaction-loss'), false);
+    assert.equal(f.auditRows().some((row) => row.event === 'protection-covered'
+      && row.compactionId === built.compactionId), false);
+    const write = rows.find((row) => row.event === 'protection-write' && row.compactionId === built.compactionId);
+    assert.equal(write.count, 3, `${mode}: historical write fact keeps all three IDs`);
+    assert.deepEqual(write.ids, writtenIds);
+    assert.deepEqual(f.guard.reports().at(-1), report);
+    f.guard.stop();
+  }
+});
+
+test('BUG-2026-12-26-01：摘要自足 batch 时只计其他项被证据改判；全三kind consumed2、partial latest+batch consumed1、batch-only consumed0', async (t) => {
+  for (const mode of ['all-three', 'latest-and-batch', 'batch-only']) {
+    const f = await fixture(t);
+    const built = batchSummaryCompaction(`evidence-bug01-batch-${mode}`);
+    const session = makeSession(built);
+    const identity = { sessionId: session.id, compactionId: built.compactionId };
+    f.guard.start();
+    f.emit(session, eventOf(built, 'compaction/start'));
+    f.emit(session, eventOf(built, 'compaction/summary'));
+    await f.guard.flush();
+    const evidence = new ProtectionEvidenceStore({ rootDir: f.evidenceRoot });
+    const original = await evidence.coverageFor(identity);
+    assert.equal(original.ok, true);
+    assert.deepEqual(original.coverage.entries.map((entry) => entry.kind), ['latest-user', 'batch', 'rollback']);
+    if (mode !== 'all-three') {
+      const kinds = mode === 'latest-and-batch' ? ['latest-user', 'batch'] : ['batch'];
+      const raw = JSON.parse(await fs.readFile(evidence.manifestPath(identity), 'utf8'));
+      raw.payload.entries = raw.payload.entries.filter((entry) => kinds.includes(entry.kind));
+      await rewriteEvidenceEnvelope(evidence, identity, raw);
+    }
+    const readBack = await evidence.coverageFor(identity);
+    assert.equal(readBack.ok, true);
+    assert.equal(readBack.coverage.materializedIds.length, mode === 'all-three' ? 3 : (mode === 'latest-and-batch' ? 2 : 1));
+    f.emit(session, checkpointOf(built));
+    session.surface.nodes = [...built.postSurface];
+    f.emit(session, eventOf(built, 'compaction/end'));
+    await f.settle();
+    const report = f.guard.status.lastReport;
+    const rows = f.auditRows();
+    const check = (name) => report.checks.find((item) => item.name === name);
+    const covered = report.checks.filter((item) => typeof item.coveredByProtection === 'string');
+    const write = rows.find((row) => row.event === 'protection-write' && row.compactionId === built.compactionId);
+    const coveredAudit = rows.find((row) => row.event === 'protection-covered' && row.compactionId === built.compactionId);
+    const loss = rows.find((row) => row.event === 'compaction-loss' && row.compactionId === built.compactionId);
+    assert.equal(check('batch-list').status, 'pass', 'batch is covered by the summary itself');
+    assert.equal(check('batch-list').coveredByProtection, undefined, 'summary pass is not evidence consumption');
+    assert.deepEqual(report.protectedEntries, covered.map((item) => item.coveredByProtection));
+    assert.equal(write.count, 3);
+    assert.equal(write.ids.length, 3);
+    if (mode === 'all-three') {
+      assert.equal(report.ok, true);
+      assert.equal(check('latest-user-message').status, 'pass');
+      assert.equal(check('rollback-point').status, 'pass');
+      assert.deepEqual(report.protectedEntries, [original.coverage.materializedIds[0], original.coverage.materializedIds[2]]);
+      assert.equal(report.protectedEntries.length, 2);
+      assert.equal(loss, undefined, 'all checks pass: no loss audit');
+      assert.equal(coveredAudit.count, 2);
+      assert.deepEqual(coveredAudit.ids, report.protectedEntries);
+      assert.deepEqual(coveredAudit.names, ['latest-user-message', 'rollback-point']);
+    } else if (mode === 'latest-and-batch') {
+      assert.equal(report.ok, false);
+      assert.deepEqual(report.failures.map((item) => item.name), ['rollback-point']);
+      assert.equal(check('latest-user-message').status, 'pass');
+      assert.equal(check('rollback-point').status, 'fail');
+      assert.deepEqual(report.protectedEntries, [original.coverage.materializedIds[0]]);
+      assert.equal(loss.entries, 1, 'only the one actually reclassified check is counted, not the two available entries');
+      assert.deepEqual(loss.failures, ['rollback-point']);
+      assert.deepEqual(coveredAudit.ids, report.protectedEntries);
+      assert.deepEqual(coveredAudit.names, ['latest-user-message']);
+    } else {
+      assert.equal(report.ok, false);
+      assert.deepEqual(report.failures.map((item) => item.name).sort(), ['latest-user-message', 'rollback-point']);
+      assert.equal(check('latest-user-message').status, 'fail');
+      assert.equal(check('rollback-point').status, 'fail');
+      assert.deepEqual(report.protectedEntries, [], 'the only available batch entry went to an already-passing summary check');
+      assert.equal(coveredAudit, undefined);
+      assert.equal(loss.entries, 0, 'available one but actually consumed zero');
+      assert.deepEqual([...loss.failures].sort(), ['latest-user-message', 'rollback-point']);
+    }
+    assert.deepEqual(f.guard.reports().at(-1), report);
+    f.guard.stop();
+  }
+});
+
+test('BUG-2026-12-26-01：真实提交写失败（未提交）时报告与损失不统计写时 ID；fail-closed 保持', async (t) => {
+  let failWrite = true;
+  let cyclesPrefix = '';
+  const injected = {
+    ...fs,
+    async rename(from, to) {
+      if (failWrite && String(to).startsWith(cyclesPrefix) && String(from).includes(`${path.sep}v1${path.sep}tmp${path.sep}`)) {
+        const error = new Error('simulated BUG-01 uncommitted evidence write');
+        error.code = 'EIO';
+        throw error;
+      }
+      return fs.rename(from, to);
+    },
+  };
+  const f = await fixture(t, { protectionEvidenceFs: injected });
+  cyclesPrefix = `${path.join(f.evidenceRoot, 'v1', 'cycles')}${path.sep}`;
+  const built = tightCompaction('evidence-bug01-uncommitted');
+  const session = makeSession(built);
+  const identity = { sessionId: session.id, compactionId: built.compactionId };
+  f.guard.start();
+  emitCycle(f, session, built);
+  await f.settle();
+  const report = f.guard.status.lastReport;
+  const rows = f.auditRows();
+  assert.equal(report.ok, false);
+  assert.equal(report.protection, 'unavailable');
+  assert.equal(report.protectionWrite, 'failed');
+  assert.deepEqual(report.protectedEntries, []);
+  const loss = rows.find((row) => row.event === 'compaction-loss' && row.compactionId === built.compactionId);
+  assert.ok(loss);
+  assert.equal(loss.entries, 0);
+  assert.equal(loss.failures.length, 3);
+  assert.equal(rows.some((row) => row.event === 'protection-write' && row.compactionId === built.compactionId), false);
+  assert.equal((await new ProtectionEvidenceStore({ rootDir: f.evidenceRoot }).coverageFor(identity)).ok, false);
+  assert.equal(f.auditRows().some((row) => row.event === 'protection-covered'
+    && row.compactionId === built.compactionId), false);
   f.guard.stop();
 });
 

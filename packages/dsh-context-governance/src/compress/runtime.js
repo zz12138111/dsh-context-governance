@@ -2167,7 +2167,7 @@ export class CompressionGuard {
     };
   }
 
-  #record(report, state) {
+  #record(report, state, protectedEntries = []) {
     const enriched = {
       ...report,
       // S1：让 early 等待者能按 session/cycle 过滤，避免拿到别的会话/别的周期的 lastReport。
@@ -2183,8 +2183,9 @@ export class CompressionGuard {
       startedAt: state?.snapshot?.capturedAt ?? null,
       lateSnapshot: state?.lateSnapshot === true,
       protectionWrite: state?.protectionWrite ?? 'not-attempted',
-      // 兼容旧报告字段名：这里只回显本周期已提交安全证据 ID，不是可经 mem_* 查询的记忆条。
-      protectedEntries: Array.isArray(state?.evidenceIds) ? [...state.evidenceIds] : [],
+      // 兼容旧报告字段名：只回显本次原谓词实际改判使用的覆盖 ID（checks.coveredByProtection）；
+      // 写时快照（state.evidenceIds）仅留作历史写入事实，可用的 coverage 也不是消费数。
+      protectedEntries: [...protectedEntries],
     };
     this.#reports.push(enriched);
     if (this.#reports.length > MAX_REPORTS) {
@@ -2990,13 +2991,16 @@ export class CompressionGuard {
             // 用户 A：指令/目录由宿主 pre-step 自愈，插件不重建、不计 rule-injection 失败。
             delegateRuleInjection: true,
           });
-          state.reported = true;
-          state.report = this.#record(report, state);
-          // C34 作废后的口径：摘要未覆盖但已由保护条目覆盖的类别 → 不判 unacceptable，
-          // 但**保留一行可见审计**（不静默），便于回溯"哪类按现判据由 materialized 保护记录覆盖"（G3：不表上下文无损）。
+          // BUG-2026-12-26-01: 只把原谓词本次实际由 coverage 改判的 checks 算作 consumed；
+          // 摘要自身已 pass 的项不会进入 coveredByProtection，也不得列入报告/loss 统计。
           const coveredChecks = Array.isArray(report.checks)
             ? report.checks.filter((item) => typeof item.coveredByProtection === 'string')
             : [];
+          const coveredIdsForReport = coveredChecks.map((item) => String(item.coveredByProtection));
+          state.reported = true;
+          state.report = this.#record(report, state, coveredIdsForReport);
+          // C34 作废后的口径：摘要未覆盖但已由保护条目覆盖的类别 → 不判 unacceptable，
+          // 但**保留一行可见审计**（不静默），便于回溯"哪类按现判据由 materialized 保护记录覆盖"（G3：不表上下文无损）。
           if (coveredChecks.length > 0) {
             this.#auditEvent('protection-covered', {
               sessionId: state.sessionId,
@@ -3004,7 +3008,7 @@ export class CompressionGuard {
               manual: state.manual === true,
               count: coveredChecks.length,
               names: coveredChecks.map((item) => String(item.name)),
-              ids: coveredChecks.map((item) => String(item.coveredByProtection)),
+              ids: coveredIdsForReport,
               reason: coverageEntriesForReport.some((entry) => entry.source === 'protection-evidence')
                 ? 'evidence-coverage'
                 : 'summary-paraphrase',
@@ -3044,7 +3048,7 @@ export class CompressionGuard {
               trigger: manual ? 'manual' : 'auto',
               ...(state.manual === null ? { reason: 'late-mount' } : {}),
               failures: [...new Set(immediateFailures.map((item) => item.name))],
-              entries: state.evidenceIds?.length ?? 0,
+              entries: state.report?.protectedEntries?.length ?? 0,
               lossClass: immediateFailures.some((item) => item.lossClass === 'b-class-loss') ? 'b-class-loss' : 'user-rule-loss',
               disposition: 'unacceptable',
               dispositionRule: 'v1',

@@ -398,8 +398,17 @@ test('B2c：早压草稿已持久且 compactNow 先于 start；超时 unknown �
     assert.equal(rows.some((row) => row.event === 'protection-write-failed'
       || row.event === 'protection-evidence-coverage-unavailable'), false);
     assert.equal(f.guard.status.lastReport?.protectionWrite, 'ok');
-    assert.deepEqual(f.guard.status.lastReport?.protectedEntries, bound.coverage.materializedIds,
-      '报告只回显本周期实际转正的安全证据 IDs（不是旧 MEM IDs）');
+    // FIVE_SECTION 摘要已让三项自行 pass，原谓词不会用 coverage 改判它们；
+    // 三 kind 转正/可用仍是事实（bound/write 断言保留），但 consumed 回显必须为 0。
+    assert.equal(bound.ok, true);
+    assert.equal(bound.coverage.materializedIds.length, 3, '转正后三 kind 仍实际可用');
+    assert.deepEqual(f.guard.status.lastReport?.protectedEntries, [],
+      '摘要已自足的三项没有 coveredByProtection，不计为实际消费');
+    assert.equal(f.guard.status.lastReport?.checks.some((item) => item.coveredByProtection !== undefined), false,
+      '摘要 pass 不是证据改判');
+    assert.equal(rows.some((row) => row.event === 'protection-covered' && row.compactionId === f.built.compactionId), false,
+      '没有实际改判时不得写 protection-covered');
+    assert.equal(rows.some((row) => row.event === 'compaction-loss'), false, '摘要自身 pass，不得假报 loss');
     assert.ok(rows.some((row) => row.event === 'compaction-cost'));
     assert.equal(rows.some((row) => row.event === 'early-start-missing'), false);
   } finally {

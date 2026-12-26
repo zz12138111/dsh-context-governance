@@ -260,12 +260,35 @@ test('T5：压缩周期中的敏感用户消息不进 audit、普通记忆或安
         'committedAt', 'compactionId', 'entries', 'expiresAt', 'retiredAt', 'sessionId', 'state',
       ]);
       for (const entry of envelope.payload.entries) assert.deepEqual(Object.keys(entry).sort(), ['id', 'kind']);
+      assert.deepEqual(envelope.payload.entries.map((entry) => entry.kind), ['latest-user', 'batch', 'rollback'],
+        '安全域真实落盘本周期三 kind 证据');
+      assert.equal(envelope.payload.entries.length, 3);
+      for (const entry of envelope.payload.entries) assert.match(entry.id, /^psev_[0-9a-f]{32}$/,
+        '安全域只带不透明 psev ID');
+      const rows = auditText.split('\n').filter(Boolean).map((line) => JSON.parse(line));
+      const write = rows.find((row) => row.event === 'protection-write' && row.compactionId === built.compactionId);
+      assert.ok(write, '保护写入历史审计仍在');
+      assert.equal(write.count, 3);
+      assert.deepEqual(write.ids, envelope.payload.entries.map((entry) => entry.id));
+      for (const id of write.ids) assert.match(id, /^psev_[0-9a-f]{32}$/,
+        '审计只带不透明 psev ID，不夹正文');
       const reportText = JSON.stringify(guard.status.lastReport);
       assert.equal(reportText.includes('hunter2'), false, '报告不回落正文/脱敏标题');
       assert.equal(reportText.includes('ghp_'), false, '报告不回落令牌');
       const status = guard.status;
       assert.equal(status.writeLatency.count, 1);
-      assert.equal(reportText.includes('psev_'), true, '报告只带不透明安全证据 ID 供审计');
+      // FIVE_SECTION 摘要自身已让三项 pass，原谓词不消费证据改判：报告不得把可用证据
+      // 伪报为 consumed。原“only opaque ID”安全证明由上面的真实证据/历史写审计承接。
+      assert.equal(status.lastReport.ok, true);
+      assert.equal(status.lastReport.protection, 'ok');
+      assert.deepEqual(status.lastReport.protectedEntries, [],
+        '摘要自足且无 coveredByProtection：actual consumed 为 0，不要求报告携带 psev ID');
+      assert.equal(status.lastReport.checks.some((item) => item.coveredByProtection !== undefined), false,
+        '摘要 pass 不得伪称由安全证据改判');
+      assert.equal(reportText.includes('psev_'), false);
+      assert.equal(rows.some((row) => row.event === 'protection-covered'), false,
+        '没有实际改判时不得写 protection-covered');
+      assert.equal(rows.some((row) => row.event === 'compaction-loss'), false, '摘要自身 pass，不得假报 loss');
       assert.ok(Number.isFinite(status.writeLatency.p50Ms));
       assert.ok(Number.isFinite(status.writeLatency.p95Ms));
     } finally {
